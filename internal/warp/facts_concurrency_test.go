@@ -37,7 +37,7 @@ func TestExitFactsObservesExitsConcurrently(t *testing.T) {
 	}
 
 	start := time.Now()
-	facts := pool.exitFacts(context.Background(), observe, true)
+	facts := pool.exitFacts(context.Background(), observe, FactSelection{})
 	elapsed := time.Since(start)
 
 	if got := calls.Load(); got != exits {
@@ -86,7 +86,7 @@ func TestExitFactsSerialObservesExitsInSeries(t *testing.T) {
 	}
 
 	start := time.Now()
-	facts := pool.exitFacts(context.Background(), observe, false)
+	facts := pool.exitFacts(context.Background(), observe, FactSelection{Serial: true})
 	elapsed := time.Since(start)
 
 	if len(facts) != exits {

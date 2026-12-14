@@ -275,8 +275,19 @@ func (e *Exit) factLocked() ExitFact {
 // siempre pasa ObserveEgressIP.
 type egressObserver func(*Exit, context.Context) (string, string, time.Time, error)
 
+// FactSelection elige qué exits observar y cómo. El cero (IDs vacío, Serial
+// false) es "todas, en paralelo, en el orden del pool", que es el default.
+type FactSelection struct {
+	// IDs limita la observación a esas exits, EN ESE ORDEN: el consumidor decide
+	// qué salidas le sirven y en qué prioridad las lee. Un id desconocido se
+	// ignora en silencio, y una lista vacía significa todas.
+	IDs []string
+	// Serial observa de a una (FIFO) en vez de en paralelo.
+	Serial bool
+}
+
 func (p *Pool) ExitFacts(ctx context.Context) []ExitFact {
-	return p.exitFacts(ctx, (*Exit).ObserveEgressIP, true)
+	return p.ExitFactsSelect(ctx, FactSelection{})
 }
 
 // ExitFactsSerial observa las exits en serie, en el orden del pool: es el modo
@@ -285,18 +296,37 @@ func (p *Pool) ExitFacts(ctx context.Context) []ExitFact {
 // UN traceTimeout, que es lo que hace que el deadline del handler no dependa de
 // pool_size; en serie sí depende, por eso el handler le da otro techo.
 func (p *Pool) ExitFactsSerial(ctx context.Context) []ExitFact {
-	return p.exitFacts(ctx, (*Exit).ObserveEgressIP, false)
+	return p.ExitFactsSelect(ctx, FactSelection{Serial: true})
 }
 
-// exitFacts arma los hechos de todas las exits observando el egreso de cada una,
-// en paralelo o en serie según pida el consumidor.
-func (p *Pool) exitFacts(ctx context.Context, observe egressObserver, parallel bool) []ExitFact {
+// ExitFactsSelect arma los hechos de las exits elegidas, observando el egreso de
+// cada una en paralelo o en serie según la selección.
+func (p *Pool) ExitFactsSelect(ctx context.Context, sel FactSelection) []ExitFact {
+	return p.exitFacts(ctx, (*Exit).ObserveEgressIP, sel)
+}
+
+// exitFacts arma los hechos aplicando la selección del consumidor.
+func (p *Pool) exitFacts(ctx context.Context, observe egressObserver, sel FactSelection) []ExitFact {
 	p.mu.Lock()
+	chosen := p.exits
+	if len(sel.IDs) > 0 {
+		// Orden del consumidor, no del pool: si pidió 3, 1 y 4, recibe 3, 1 y 4.
+		byID := make(map[string]*Exit, len(p.exits))
+		for _, e := range p.exits {
+			byID[e.ID] = e
+		}
+		chosen = make([]*Exit, 0, len(sel.IDs))
+		for _, id := range sel.IDs {
+			if e, ok := byID[id]; ok {
+				chosen = append(chosen, e)
+			}
+		}
+	}
 	pairs := make([]struct {
 		e *Exit
 		f ExitFact
-	}, 0, len(p.exits))
-	for _, e := range p.exits {
+	}, 0, len(chosen))
+	for _, e := range chosen {
 		pairs = append(pairs, struct {
 			e *Exit
 			f ExitFact
@@ -320,7 +350,7 @@ func (p *Pool) exitFacts(ctx context.Context, observe egressObserver, parallel b
 		}
 	}
 
-	if !parallel {
+	if sel.Serial {
 		for i, pr := range pairs {
 			out[i] = pr.f
 			observeOne(i, pr.e)

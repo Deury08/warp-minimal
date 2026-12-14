@@ -31,3 +31,35 @@ func TestFactObserveFIFOParsesTheQuery(t *testing.T) {
 		}
 	}
 }
+
+// TestFactSelectionParsesIDs pins the selection wire contract: the consumer
+// names exits with ?ids=a,b,c, in its own order, and blank entries are dropped.
+func TestFactSelectionParsesIDs(t *testing.T) {
+	cases := []struct {
+		query    string
+		wantIDs  []string
+		wantFIFO bool
+	}{
+		{"", nil, false},
+		{"?ids=", nil, false},
+		{"?ids=warp-b,warp-a", []string{"warp-b", "warp-a"}, false},
+		{"?ids=+warp-a+,,warp-c+,", []string{"warp-a", "warp-c"}, false},
+		{"?ids=warp-a&observe=fifo", []string{"warp-a"}, true},
+		{"?observe=fifo", nil, true},
+	}
+	for _, c := range cases {
+		r := httptest.NewRequest(http.MethodGet, "/exits"+c.query, nil)
+		got := factSelection(r)
+		if len(got.IDs) != len(c.wantIDs) {
+			t.Fatalf("factSelection(%q).IDs = %v, want %v", c.query, got.IDs, c.wantIDs)
+		}
+		for i := range c.wantIDs {
+			if got.IDs[i] != c.wantIDs[i] {
+				t.Fatalf("factSelection(%q).IDs = %v, want %v", c.query, got.IDs, c.wantIDs)
+			}
+		}
+		if got.Serial != c.wantFIFO {
+			t.Fatalf("factSelection(%q).Serial = %v, want %v", c.query, got.Serial, c.wantFIFO)
+		}
+	}
+}
