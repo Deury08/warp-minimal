@@ -462,9 +462,11 @@ type exitFacts interface {
 	ExitFact(ctx context.Context, id string) (warp.ExitFact, bool)
 }
 
-// factObserverTimeout acota la observación de IP de todas las exits. Con
-// pool_size 2 y los traces serializados por exit, el peor caso son dos traces.
-const factObserverTimeout = 30 * time.Second
+// factObserverTimeout acota la observación de IP de todas las exits. Las exits
+// se observan en paralelo (cada una serializa su propio trace con obsMu), así
+// que el peor caso es UN traceTimeout, no uno por exit: el valor no depende de
+// pool_size y no hay que subirlo al subir el pool. El margen cubre el fan-out.
+const factObserverTimeout = 15 * time.Second
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")

@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -269,7 +270,17 @@ func (e *Exit) factLocked() ExitFact {
 // ExitFacts devuelve los hechos de todas las exits, cada una con su IP de
 // egreso observada. La red corre FUERA de Pool.mu: nunca se toma el mutex del
 // pool durante un trace, para no bloquear Acquire mientras hablamos con 1.1.1.1.
+// egressObserver observa la IP de egreso de UNA exit. Existe para que el
+// fan-out de ExitFacts se pueda probar sin un netstack vivo: la producción
+// siempre pasa ObserveEgressIP.
+type egressObserver func(*Exit, context.Context) (string, string, time.Time, error)
+
 func (p *Pool) ExitFacts(ctx context.Context) []ExitFact {
+	return p.exitFacts(ctx, (*Exit).ObserveEgressIP)
+}
+
+// exitFacts arma los hechos de todas las exits observando el egreso de cada una.
+func (p *Pool) exitFacts(ctx context.Context, observe egressObserver) []ExitFact {
 	p.mu.Lock()
 	pairs := make([]struct {
 		e *Exit
@@ -284,19 +295,29 @@ func (p *Pool) ExitFacts(ctx context.Context) []ExitFact {
 	p.mu.Unlock()
 
 	out := make([]ExitFact, len(pairs))
+	// Fan-out: cada exit observa su propio túnel y su propio obsMu ya serializa los
+	// traces de esa exit, así que observarlas en paralelo no pisa nada y acota el
+	// handler a UN traceTimeout en vez de uno por exit. Cada goroutine escribe su
+	// propio índice, así que no hay carrera entre ellas.
+	var wg sync.WaitGroup
 	for i, pr := range pairs {
 		out[i] = pr.f
-		if ip, family, at, err := pr.e.ObserveEgressIP(ctx); ip != "" || err == nil {
-			out[i].IP = ip
-			out[i].Family = family
-			out[i].ObservedAt = epochSec(at)
-		}
-		// traceFact lee la cache (obsMu), nunca dispara un trace: se arma fuera de
-		// Pool.mu y DESPUÉS de observar, así describe el mismo intento que la IP.
-		if tr, ok := pr.e.traceFact(); ok {
-			out[i].Trace = &tr
-		}
+		wg.Add(1)
+		go func(i int, e *Exit) {
+			defer wg.Done()
+			if ip, family, at, err := observe(e, ctx); ip != "" || err == nil {
+				out[i].IP = ip
+				out[i].Family = family
+				out[i].ObservedAt = epochSec(at)
+			}
+			// traceFact lee la cache (obsMu), nunca dispara un trace: se arma
+			// DESPUÉS de observar, así describe el mismo intento que la IP.
+			if tr, ok := e.traceFact(); ok {
+				out[i].Trace = &tr
+			}
+		}(i, pr.e)
 	}
+	wg.Wait()
 	return out
 }
 
