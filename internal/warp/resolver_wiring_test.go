@@ -150,3 +150,32 @@ func TestDialResolverBoundsABlackHoledUDPExchange(t *testing.T) {
 		t.Fatalf("read timed out after %s, too early for the %s deadline", elapsed, resolverDialTimeout)
 	}
 }
+
+// NewMasqueTunnel is the constructor the pool actually uses, and its first act is
+// enrollment. Proving that enrollment goes to the configured server closes the
+// first half of the propagation the review found untested: if the constructor
+// dropped or ignored the resolver it receives, this lookup would go to the
+// platform resolver and the fake server would see nothing.
+//
+// The device id/token are invented on purpose: the point is where the lookup
+// goes, and the request is expected to die at connect, never at Cloudflare.
+func TestNewMasqueTunnelEnrollsThroughConfiguredResolver(t *testing.T) {
+	answer := netip.MustParseAddr("127.0.0.9")
+	addr, queries := startCountingFakeDNS(t, answer)
+
+	resolver, err := NewResolver(addr)
+	if err != nil {
+		t.Fatalf("NewResolver(%q): %v", addr, err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cfg := WireGuardConfig{DeviceID: "test-device", Token: "test-token"}
+	if _, err := NewMasqueTunnel(ctx, cfg, "", resolver); err == nil {
+		t.Fatal("NewMasqueTunnel succeeded against a dead loopback address")
+	}
+	if got := queries.Load(); got == 0 {
+		t.Fatalf("NewMasqueTunnel never queried the configured DNS server at %s: enrollment ignored the resolver", addr)
+	}
+}
