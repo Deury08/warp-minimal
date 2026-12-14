@@ -30,7 +30,7 @@ var endpoints = []string{
 
 func main() {
 	fmt.Println("Registering a WARP device...")
-	cfg, err := warp.RegisterDevice(context.Background())
+	cfg, err := warp.RegisterDevice(context.Background(), nil)
 	if err != nil {
 		fmt.Println("register:", err)
 		os.Exit(1)

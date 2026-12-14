@@ -40,7 +40,7 @@ func main() {
 	ctx := context.Background()
 
 	fmt.Println("Registering a WARP device...")
-	cfgBase, err := warp.RegisterDevice(ctx)
+	cfgBase, err := warp.RegisterDevice(ctx, nil)
 	if err != nil {
 		fmt.Println("register:", err)
 		os.Exit(1)
@@ -61,7 +61,7 @@ func main() {
 		cfg := cfgBase
 		cfg.Endpoint = ep
 
-		t, err := warp.NewTunnel(ctx, cfg)
+		t, err := warp.NewTunnel(ctx, cfg, nil)
 		if err != nil {
 			fmt.Printf("%-24s -> newTunnel error: %v\n", ep, err)
 			continue

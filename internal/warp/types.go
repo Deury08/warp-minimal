@@ -55,6 +55,11 @@ func (e *Exit) DialContext(ctx context.Context, network, addr string) (net.Conn,
 type PoolConfig struct {
 	PoolSize int
 	Stack    string
+	// Resolver, when set, is used for every outbound hostname lookup: the
+	// control plane (registration, enrollment) and CONNECT targets. nil keeps
+	// the platform resolver, which is today's behaviour for every config that
+	// does not set one.
+	Resolver *net.Resolver
 }
 
 type WireGuardConfig struct {

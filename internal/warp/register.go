@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -65,8 +66,9 @@ type registrationResponse struct {
 	} `json:"config"`
 }
 
-// RegisterDevice registers a new WARP device with Cloudflare.
-func RegisterDevice(ctx context.Context) (WireGuardConfig, error) {
+// RegisterDevice registers a new WARP device with Cloudflare. resolver, when
+// non-nil, is the DNS resolver this call must use; nil keeps the platform one.
+func RegisterDevice(ctx context.Context, resolver *net.Resolver) (WireGuardConfig, error) {
 	// 1. Generate X25519 key pair (scalar = private key, curve point = public key).
 	privateKey := make([]byte, 32)
 	if _, err := rand.Read(privateKey); err != nil {
@@ -105,7 +107,7 @@ func RegisterDevice(ctx context.Context) (WireGuardConfig, error) {
 	httpReq.Header.Set("User-Agent", userAgent)
 	httpReq.Header.Set("Cf-Client-Version", cfClientVersion)
 
-	resp, err := http.DefaultClient.Do(httpReq)
+	resp, err := controlPlaneClient(resolver).Do(httpReq)
 	if err != nil {
 		return WireGuardConfig{}, fmt.Errorf("POST registration: %w", err)
 	}
@@ -224,7 +226,7 @@ type enrollResponse struct {
 // EnrollAndAddresses switches the registered device to the MASQUE tunnel type
 // (ECDSA P-256 key enrollment, mirroring the official client) and returns the
 // post-enrollment interface addresses.
-func EnrollAndAddresses(ctx context.Context, deviceID, token string, pubDER []byte) (string, string, string, string, error) {
+func EnrollAndAddresses(ctx context.Context, deviceID, token string, pubDER []byte, resolver *net.Resolver) (string, string, string, string, error) {
 	payload, err := json.Marshal(struct {
 		Key     string `json:"key"`
 		KeyType string `json:"key_type"`
@@ -244,7 +246,7 @@ func EnrollAndAddresses(ctx context.Context, deviceID, token string, pubDER []by
 	req.Header.Set("Cf-Client-Version", cfClientVersion)
 	req.Header.Set("Authorization", "Bearer "+token)
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := controlPlaneClient(resolver).Do(req)
 	if err != nil {
 		return "", "", "", "", fmt.Errorf("PATCH enrollment: %w", err)
 	}

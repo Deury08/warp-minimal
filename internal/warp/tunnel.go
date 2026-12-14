@@ -60,6 +60,10 @@ type Tunnel struct {
 	// masqueClose terminates the MASQUE session when set (WG path: nil).
 	masqueClose func()
 
+	// resolver, when set, replaces the platform resolver for CONNECT target
+	// lookups (see resolveTarget). nil keeps today's behaviour.
+	resolver *net.Resolver
+
 	// onDead notifies the owner (pool) when the MASQUE session dies, so the
 	// exit can be failed and replaced without waiting for a dial error.
 	onDeadMu sync.Once
@@ -84,7 +88,7 @@ var _ wgtun.Device = (*netstackTun)(nil)
 
 // NewTunnel builds and brings up one userspace WireGuard tunnel toward the
 // Cloudflare WARP peer described by cfg.
-func NewTunnel(ctx context.Context, cfg WireGuardConfig) (*Tunnel, error) {
+func NewTunnel(ctx context.Context, cfg WireGuardConfig, resolver *net.Resolver) (*Tunnel, error) {
 	if _, err := base64.StdEncoding.DecodeString(cfg.PrivateKey); err != nil {
 		return nil, fmt.Errorf("decode private key: %w", err)
 	}
@@ -154,6 +158,7 @@ func NewTunnel(ctx context.Context, cfg WireGuardConfig) (*Tunnel, error) {
 		ep:          ep,
 		tfile:       fileR,
 		defaultIPv6: cfg.ClientIPv6 != "",
+		resolver:    resolver,
 	}
 	nt := &netstackTun{
 		t:      t,
@@ -317,9 +322,16 @@ func (t *Tunnel) resolveTarget(ctx context.Context, addr string) (netip.AddrPort
 	// que hace consultas UDP DNS directamente para evitar esa limitación.
 	var ips []netip.Addr
 	var err error
-	resolver := net.DefaultResolver
+	resolver := t.resolver
+	if resolver == nil {
+		// Unset: keep today's behaviour exactly (platform resolver, or a pure
+		// Go resolver in ipv6-only mode).
+		resolver = net.DefaultResolver
+		if t.defaultIPv6 {
+			resolver = &net.Resolver{PreferGo: true}
+		}
+	}
 	if t.defaultIPv6 {
-		resolver = &net.Resolver{PreferGo: true}
 		ips, err = resolver.LookupNetIP(ctxDial, "ip6", host)
 		if err != nil || len(ips) == 0 {
 			ips4, err2 := resolver.LookupNetIP(ctxDial, "ip", host)
