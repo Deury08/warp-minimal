@@ -37,7 +37,7 @@ func TestExitFactsObservesExitsConcurrently(t *testing.T) {
 	}
 
 	start := time.Now()
-	facts := pool.exitFacts(context.Background(), observe)
+	facts := pool.exitFacts(context.Background(), observe, true)
 	elapsed := time.Since(start)
 
 	if got := calls.Load(); got != exits {
@@ -54,6 +54,53 @@ func TestExitFactsObservesExitsConcurrently(t *testing.T) {
 	for i, f := range facts {
 		if f.IP != "2a09:bac5:3050:aa::11:21e" || f.Family != "v6" {
 			t.Fatalf("fact[%d] = ip %q family %q, want the observed address on every exit", i, f.IP, f.Family)
+		}
+	}
+}
+
+// TestExitFactsSerialObservesExitsInSeries pins the FIFO mode the consumer can
+// request with ?observe=fifo: same facts, observed one exit at a time in pool
+// order. It exists so the mode is a real choice and not a label on the same
+// behaviour - if someone ever drops the serial branch, this fails.
+func TestExitFactsSerialObservesExitsInSeries(t *testing.T) {
+	const exits = 4
+	const perTrace = 100 * time.Millisecond
+
+	pool := &Pool{}
+	for i := 0; i < exits; i++ {
+		pool.exits = append(pool.exits, &Exit{ID: fmt.Sprintf("warp-%d", i)})
+	}
+
+	var inFlight, peak atomic.Int64
+	observe := func(e *Exit, ctx context.Context) (string, string, time.Time, error) {
+		now := inFlight.Add(1)
+		for {
+			old := peak.Load()
+			if now <= old || peak.CompareAndSwap(old, now) {
+				break
+			}
+		}
+		time.Sleep(perTrace)
+		inFlight.Add(-1)
+		return "2a09:bac5:3050:aa::11:21e", "v6", time.Now(), nil
+	}
+
+	start := time.Now()
+	facts := pool.exitFacts(context.Background(), observe, false)
+	elapsed := time.Since(start)
+
+	if len(facts) != exits {
+		t.Fatalf("facts = %d, want %d", len(facts), exits)
+	}
+	if got := peak.Load(); got != 1 {
+		t.Fatalf("peak concurrent observations = %d, want 1: FIFO must not observe two exits at once", got)
+	}
+	if min := exits * perTrace; elapsed < min {
+		t.Fatalf("serial observation of %d exits took %v, want at least %v", exits, elapsed, min)
+	}
+	for i, f := range facts {
+		if f.IP == "" {
+			t.Fatalf("fact[%d] has no ip: every exit must still be observed in FIFO mode", i)
 		}
 	}
 }

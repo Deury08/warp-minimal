@@ -462,6 +462,13 @@ type exitFacts interface {
 	ExitFact(ctx context.Context, id string) (warp.ExitFact, bool)
 }
 
+// exitFactsSerial es la capacidad opcional del modo FIFO (?observe=fifo). Es
+// opcional a propósito: un pool que no la expone sigue anunciando /exits, y el
+// pedido de FIFO cae en la observación por defecto en vez de fallar.
+type exitFactsSerial interface {
+	ExitFactsSerial(ctx context.Context) []warp.ExitFact
+}
+
 // factObserverTimeout acota la observación de IP de todas las exits. Las exits
 // se observan en paralelo (cada una serializa su propio trace con obsMu), así
 // que el peor caso es UN traceTimeout, no uno por exit: el valor no depende de
@@ -474,7 +481,18 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// exitsHandler publica los hechos de todas las exits: array plano, sólo hechos.
+// factObserverTimeoutFIFO es el techo del modo FIFO (?observe=fifo), donde las
+// exits se observan en serie: cuesta hasta un traceTimeout por exit, así que el
+// techo sí depende de pool_size. Cubre hasta seis exits a 10s cada uno. El modo
+// por defecto (paralelo) no depende del tamaño del pool.
+const factObserverTimeoutFIFO = 60 * time.Second
+
+// factObserveFIFO dice si el consumidor pidió el modo FIFO. Silencioso por
+// contrato, como el resto del endpoint: sólo el valor exacto "fifo" cambia el
+// modo, cualquier otra cosa (o nada) cae en paralelo.
+func factObserveFIFO(r *http.Request) bool {
+	return strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("observe")), "fifo")
+}
 func exitsHandler(pool appPool) http.HandlerFunc {
 	facts, ok := pool.(exitFacts)
 	if !ok {
@@ -485,8 +503,17 @@ func exitsHandler(pool appPool) http.HandlerFunc {
 			http.Error(w, "method not allowed; use GET", http.StatusMethodNotAllowed)
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), factObserverTimeout)
+		fifo := factObserveFIFO(r)
+		timeout := factObserverTimeout
+		if fifo {
+			timeout = factObserverTimeoutFIFO
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
+		if serial, ok := pool.(exitFactsSerial); fifo && ok {
+			writeJSON(w, http.StatusOK, serial.ExitFactsSerial(ctx))
+			return
+		}
 		writeJSON(w, http.StatusOK, facts.ExitFacts(ctx))
 	}
 }
