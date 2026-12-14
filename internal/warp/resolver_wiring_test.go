@@ -2,6 +2,7 @@ package warp
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"sync/atomic"
@@ -99,5 +100,53 @@ func TestResolveTargetWithoutResolverNeverQueriesConfiguredServer(t *testing.T) 
 
 	if got := queries.Load(); got != 0 {
 		t.Fatalf("tunnel queried the configured DNS server %s %d time(s) with no resolver installed", addr, got)
+	}
+}
+
+// A configured server that accepts the datagram and then says nothing must not
+// stall a lookup. UDP has no handshake, so the dial timeout alone bounds nothing
+// here: the response read is the step that hangs, and only a connection deadline
+// stops it. The bounded read below is that deadline, observed from outside.
+func TestDialResolverBoundsABlackHoledUDPExchange(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen black hole: %v", err)
+	}
+	t.Cleanup(func() { pc.Close() })
+	// Drain and ignore: the server never answers, which is the black hole.
+	go func() {
+		buf := make([]byte, 512)
+		for {
+			if _, _, err := pc.ReadFrom(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	conn, err := dialResolver(ctx, "udp", pc.LocalAddr().String())
+	if err != nil {
+		t.Fatalf("dialResolver: %v", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.Write([]byte("query")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	start := time.Now()
+	_, readErr := conn.Read(make([]byte, 512))
+	elapsed := time.Since(start)
+
+	var netErr net.Error
+	if !errors.As(readErr, &netErr) || !netErr.Timeout() {
+		t.Fatalf("read error = %v, want a timeout from the connection deadline", readErr)
+	}
+	if elapsed > resolverDialTimeout+3*time.Second {
+		t.Fatalf("read timed out after %s, want about %s", elapsed, resolverDialTimeout)
+	}
+	if elapsed < resolverDialTimeout/2 {
+		t.Fatalf("read timed out after %s, too early for the %s deadline", elapsed, resolverDialTimeout)
 	}
 }
