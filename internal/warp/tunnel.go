@@ -33,6 +33,19 @@ import (
 
 var ErrTunnelClosed = errors.New("tunnel closed")
 
+// TargetError marks a dial failure caused by the requested destination itself
+// — a name that does not resolve, an IPv4 literal on an IPv6-only stack, a
+// malformed host or port — detected before any traffic enters the tunnel.
+//
+// It is never evidence about the exit's health: a pool that blames an exit for
+// it puts a healthy exit in a 30 minute cooldown and burns one WARP device
+// enrollment replacing it. Callers must answer the request as a bad gateway
+// and leave the pool alone (see proxy.go).
+type TargetError struct{ Err error }
+
+func (e *TargetError) Error() string { return e.Err.Error() }
+func (e *TargetError) Unwrap() error { return e.Err }
+
 const (
 	// WARP requires an MTU that fits inside the WireGuard-over-UDP overhead;
 	// 1280 (IPv6 minimum) is the safe choice used by every WARP client.
@@ -268,13 +281,13 @@ func (t *Tunnel) DialContext(ctx context.Context, network, addr string) (net.Con
 
 	ap, err := t.resolveTarget(ctx, addr)
 	if err != nil {
-		return nil, fmt.Errorf("resolve %s: %w", addr, err)
+		return nil, &TargetError{Err: fmt.Errorf("resolve %s: %w", addr, err)}
 	}
 	log.Printf("DIAL %s -> %s proto=%s defaultIPv6=%v", addr, ap.Addr(), protoName(ap.Addr()), t.defaultIPv6)
 	// Forzar IPv6-only cuando el stack está en modo ipv6: rechazar direcciones
 	// IPv4 literales y no hacer fallback a IPv4 si el destino no tiene AAAA.
 	if t.defaultIPv6 && ap.Addr().Is4() {
-		return nil, fmt.Errorf("resolve %s: IPv4 address rejected in ipv6-only stack", addr)
+		return nil, &TargetError{Err: fmt.Errorf("resolve %s: IPv4 address rejected in ipv6-only stack", addr)}
 	}
 	fa := tcpip.FullAddress{
 		Addr: tcpipAddrFromNetIP(ap.Addr()),

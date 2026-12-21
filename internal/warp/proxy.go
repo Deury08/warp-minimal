@@ -44,6 +44,15 @@ func failExit(pool failable, exit EgressDialer, reason string) {
 	}
 }
 
+// isTargetError reports whether a dial failure came from the requested
+// destination itself (name resolution, address family, malformed host/port)
+// rather than from the exit's tunnel. Such a failure must never mark a healthy
+// exit failed: each replacement burns one WARP device enrollment.
+func isTargetError(err error) bool {
+	var te *TargetError
+	return errors.As(err, &te)
+}
+
 // preferable es la capacidad opcional de elegir un exit concreto por id.
 // Sólo el pool MASQUE la expone; el pool WireGuard no la implementa.
 type preferable interface {
@@ -188,7 +197,9 @@ func ProxyHandlerEgress(pool EgressPool) http.HandlerFunc {
 				return
 			}
 			log.Printf("WARP proxy error: %v", err)
-			failExit(failer, exit, err.Error())
+			if !isTargetError(err) {
+				failExit(failer, exit, err.Error())
+			}
 			http.Error(w, fmt.Sprintf("WARP proxy error: %v", err), http.StatusBadGateway)
 		}
 	}
@@ -223,7 +234,9 @@ func handleConnect(w http.ResponseWriter, r *http.Request, pool EgressPool, fail
 	if err != nil {
 		log.Printf("CONNECT %s: dial failed on exit %s: %v", target, egressExitID(exit), err)
 		http.Error(w, fmt.Sprintf("WARP dial failed: %v", err), http.StatusBadGateway)
-		failExit(failer, exit, err.Error())
+		if !isTargetError(err) {
+			failExit(failer, exit, err.Error())
+		}
 		return
 	}
 
