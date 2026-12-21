@@ -39,7 +39,7 @@ El stack WireGuard en userspace (UDP 2408, keepalive 25s) permanece disponible c
 | **Userspace** | Sin root, sin TUN, sin `NET_ADMIN` — quic-go + gVisor netstack |
 | **Huella dactilar TLS** | uTLS con ClientHello de Bun (JA4 `t13d1713h1`) para pasar filtros de huella dactilar |
 | **Endpoint de salud** | `GET /health` → estado JSON del pool más `build: {commit, built_at}` y `capabilities.exits` |
-| **API de hechos por salida** | `GET /exits` y `GET /exit/<id>` → un objeto JSON por salida: estado, `served`, flujos vivos, marcas de tiempo, la IP de egress que Cloudflare ve realmente y el resultado del último trace |
+| **API de hechos por salida** | `GET /exits` y `GET /exit/<id>` → un objeto JSON por salida: estado, `served`, flujos vivos, marcas de tiempo, la IP de egress que Cloudflare ve realmente y el resultado del último trace. `GET /exits?observe=fifo` observa las salidas de a una en vez de en paralelo: los mismos hechos, en el orden del pool, con un traceTimeout cada una |
 | **Preferencia de salida** | `Proxy-Authorization: Basic base64("<exit-id>:")` fija un pedido a una salida concreta; un id desconocido o no usable cae en la adquisición normal en vez de responder `407` |
 | **Licencia** | **MIT** (wireguard-go es MIT-like y compatible; solo el módulo del kernel de WireGuard es GPLv2 y NO se usa) |
 

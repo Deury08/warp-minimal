@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -269,7 +270,27 @@ func (e *Exit) factLocked() ExitFact {
 // ExitFacts devuelve los hechos de todas las exits, cada una con su IP de
 // egreso observada. La red corre FUERA de Pool.mu: nunca se toma el mutex del
 // pool durante un trace, para no bloquear Acquire mientras hablamos con 1.1.1.1.
+// egressObserver observa la IP de egreso de UNA exit. Existe para que el
+// fan-out de ExitFacts se pueda probar sin un netstack vivo: la producción
+// siempre pasa ObserveEgressIP.
+type egressObserver func(*Exit, context.Context) (string, string, time.Time, error)
+
 func (p *Pool) ExitFacts(ctx context.Context) []ExitFact {
+	return p.exitFacts(ctx, (*Exit).ObserveEgressIP, true)
+}
+
+// ExitFactsSerial observa las exits en serie, en el orden del pool: es el modo
+// FIFO. Un consumidor lo pide cuando prefiere un orden predecible a la latencia,
+// sabiendo que cuesta hasta un traceTimeout por exit. En paralelo el peor caso es
+// UN traceTimeout, que es lo que hace que el deadline del handler no dependa de
+// pool_size; en serie sí depende, por eso el handler le da otro techo.
+func (p *Pool) ExitFactsSerial(ctx context.Context) []ExitFact {
+	return p.exitFacts(ctx, (*Exit).ObserveEgressIP, false)
+}
+
+// exitFacts arma los hechos de todas las exits observando el egreso de cada una,
+// en paralelo o en serie según pida el consumidor.
+func (p *Pool) exitFacts(ctx context.Context, observe egressObserver, parallel bool) []ExitFact {
 	p.mu.Lock()
 	pairs := make([]struct {
 		e *Exit
@@ -284,19 +305,42 @@ func (p *Pool) ExitFacts(ctx context.Context) []ExitFact {
 	p.mu.Unlock()
 
 	out := make([]ExitFact, len(pairs))
-	for i, pr := range pairs {
-		out[i] = pr.f
-		if ip, family, at, err := pr.e.ObserveEgressIP(ctx); ip != "" || err == nil {
+	// observeOne observa UNA exit y arma su hecho. El trace de cada exit ya está
+	// serializado por su obsMu, así que quién lo llama sólo decide el orden.
+	observeOne := func(i int, e *Exit) {
+		if ip, family, at, err := observe(e, ctx); ip != "" || err == nil {
 			out[i].IP = ip
 			out[i].Family = family
 			out[i].ObservedAt = epochSec(at)
 		}
-		// traceFact lee la cache (obsMu), nunca dispara un trace: se arma fuera de
-		// Pool.mu y DESPUÉS de observar, así describe el mismo intento que la IP.
-		if tr, ok := pr.e.traceFact(); ok {
+		// traceFact lee la cache (obsMu), nunca dispara un trace: se arma
+		// DESPUÉS de observar, así describe el mismo intento que la IP.
+		if tr, ok := e.traceFact(); ok {
 			out[i].Trace = &tr
 		}
 	}
+
+	if !parallel {
+		for i, pr := range pairs {
+			out[i] = pr.f
+			observeOne(i, pr.e)
+		}
+		return out
+	}
+
+	// Fan-out: cada exit observa su propio túnel y su propio obsMu ya serializa
+	// sus traces, así que observarlas en paralelo no pisa nada y acota el handler
+	// a UN traceTimeout en vez de uno por exit. Cada goroutine escribe su índice.
+	var wg sync.WaitGroup
+	for i, pr := range pairs {
+		out[i] = pr.f
+		wg.Add(1)
+		go func(i int, e *Exit) {
+			defer wg.Done()
+			observeOne(i, e)
+		}(i, pr.e)
+	}
+	wg.Wait()
 	return out
 }
 
