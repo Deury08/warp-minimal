@@ -9,9 +9,35 @@ import (
 	"time"
 )
 
-// resolverDialTimeout bounds a single UDP/TCP exchange with the configured DNS
-// server, so an unreachable server fails fast instead of hanging a dial.
+// resolverDialTimeout bounds one exchange with the configured DNS server. It is
+// applied twice on purpose: as the dial timeout, and as a deadline on the
+// connection. The dial timeout alone does not bound UDP, which is the resolver's
+// normal network: UDP has no handshake, so the dial returns as soon as the socket
+// is bound and only the response read can hang. Without the connection deadline a
+// black-holed server would stall every lookup until the pure Go resolver's own
+// timeout, which is derived from the system resolver config this setting exists
+// to replace.
 const resolverDialTimeout = 5 * time.Second
+
+// dialResolver opens the single connection the pure Go resolver uses for one
+// exchange. network is what the resolver asks for: udp normally, tcp when a
+// response came back truncated. Any other value is not a exchange this seam
+// serves, so it is coerced to udp rather than passed through.
+func dialResolver(ctx context.Context, network, serverAddr string) (net.Conn, error) {
+	if network != "udp" && network != "tcp" {
+		network = "udp"
+	}
+	d := net.Dialer{Timeout: resolverDialTimeout}
+	conn, err := d.DialContext(ctx, network, serverAddr)
+	if err != nil {
+		return nil, err
+	}
+	if err := conn.SetDeadline(time.Now().Add(resolverDialTimeout)); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
 
 // NewResolver builds the DNS resolver the binary uses for the control plane and
 // for every CONNECT target. An empty addr returns (nil, nil): nil means "keep
@@ -42,15 +68,10 @@ func NewResolver(addr string) (*net.Resolver, error) {
 	return &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			// The resolver asks for udp, and for tcp when a response was
-			// truncated. Both go to the configured server; the address the
-			// resolver passes is the one from resolv.conf, which is exactly
-			// what this setting replaces.
-			if network != "udp" && network != "tcp" {
-				network = "udp"
-			}
-			d := net.Dialer{Timeout: resolverDialTimeout}
-			return d.DialContext(ctx, network, serverAddr)
+			// The resolver passes the address from resolv.conf, which is exactly
+			// what this setting replaces; both udp and the tcp retry go to the
+			// configured server instead.
+			return dialResolver(ctx, network, serverAddr)
 		},
 	}, nil
 }
