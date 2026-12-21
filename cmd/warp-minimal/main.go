@@ -462,11 +462,29 @@ type exitFacts interface {
 	ExitFact(ctx context.Context, id string) (warp.ExitFact, bool)
 }
 
-// exitFactsSerial es la capacidad opcional del modo FIFO (?observe=fifo). Es
-// opcional a propósito: un pool que no la expone sigue anunciando /exits, y el
-// pedido de FIFO cae en la observación por defecto en vez de fallar.
+// exitFactsSerial es la capacidad opcional de observación selectiva
+// (/exits?observe=fifo&ids=...). Es opcional a propósito: un pool que no la
+// expone sigue anunciando /exits, y la selección cae en la observación por
+// defecto en vez de fallar.
 type exitFactsSerial interface {
-	ExitFactsSerial(ctx context.Context) []warp.ExitFact
+	ExitFactsSelect(ctx context.Context, sel warp.FactSelection) []warp.ExitFact
+}
+
+// factSelection arma la selección que pidió el consumidor: qué exits (ids, en su
+// orden) y cómo (observe=fifo o paralelo). Silencioso por contrato, como el resto
+// del endpoint: ids desconocidos se ignoran y valores raros caen en el default.
+func factSelection(r *http.Request) warp.FactSelection {
+	q := r.URL.Query()
+	var ids []string
+	for _, raw := range strings.Split(q.Get("ids"), ",") {
+		if id := strings.TrimSpace(raw); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return warp.FactSelection{
+		IDs:    ids,
+		Serial: strings.EqualFold(strings.TrimSpace(q.Get("observe")), "fifo"),
+	}
 }
 
 // factObserverTimeout acota la observación de IP de todas las exits. Las exits
@@ -510,8 +528,8 @@ func exitsHandler(pool appPool) http.HandlerFunc {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
-		if serial, ok := pool.(exitFactsSerial); fifo && ok {
-			writeJSON(w, http.StatusOK, serial.ExitFactsSerial(ctx))
+		if sel, ok := pool.(exitFactsSerial); ok {
+			writeJSON(w, http.StatusOK, sel.ExitFactsSelect(ctx, factSelection(r)))
 			return
 		}
 		writeJSON(w, http.StatusOK, facts.ExitFacts(ctx))

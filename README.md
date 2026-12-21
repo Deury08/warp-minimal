@@ -50,7 +50,7 @@ The userspace WireGuard stack (UDP 2408, 25s keepalive) remains available as
 | **Userspace** | No root, no TUN, no `NET_ADMIN` — quic-go + gVisor netstack |
 | **TLS fingerprint** | uTLS with Bun ClientHello (JA4 `t13d1713h1`) to pass fingerprint gates |
 | **Health endpoint** | `GET /health` → JSON pool status plus `build: {commit, built_at}` and `capabilities.exits` |
-| **Exit facts API** | `GET /exits` and `GET /exit/<id>` → one JSON object per exit: state, `served`, live streams, timestamps, the egress IP Cloudflare actually sees, and the last trace result. `GET /exits?observe=fifo` observes the exits one at a time instead of concurrently: same facts, pool order, one trace timeout each |
+| **Exit facts API** | `GET /exits` and `GET /exit/<id>` → one JSON object per exit: state, `served`, live streams, timestamps, the egress IP Cloudflare actually sees, and the last trace result. `GET /exits?ids=<id>,<id>` returns only those exits, in the order given; `GET /exits?observe=fifo` observes them one at a time instead of concurrently: same facts, one trace timeout each |
 | **Exit preference** | `Proxy-Authorization: Basic base64("<exit-id>:")` pins a request to one exit; an unknown or unusable id falls back to normal acquisition instead of answering `407` |
 | **License** | **MIT** (wireguard-go is MIT-like and compatible; only the WireGuard kernel module is GPLv2 and is NOT used) |
 
