@@ -57,7 +57,7 @@ func newExitWG(ctx context.Context, reg *WGRegistrar) (*exitWG, error) {
 		return nil, fmt.Errorf("register device: %w", err)
 	}
 
-	tun, err := NewTunnel(ctx, cfg)
+	tun, err := NewTunnel(ctx, cfg, reg.resolver)
 	if err != nil {
 		return nil, fmt.Errorf("build wireguard tunnel: %w", err)
 	}

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -73,14 +74,19 @@ type wgPatchRequest struct {
 // WGRegistrar crea y configura un dispositivo anónimo de Cloudflare WARP
 // (WireGuard). Devuelve una WireGuardConfig lista para montar un túnel userspace.
 type WGRegistrar struct {
-	client *http.Client
+	client   *http.Client
+	resolver *net.Resolver
 }
 
 // NewWGRegistrar construye un WGRegistrar con un cliente HTTP con timeout.
-func NewWGRegistrar() *WGRegistrar {
-	return &WGRegistrar{
-		client: &http.Client{Timeout: 30 * time.Second},
+// resolver nil deja el cliente exactamente como estaba: transporte por defecto
+// y resolver del sistema. Con resolver, sólo cambia DialContext.
+func NewWGRegistrar(resolver *net.Resolver) *WGRegistrar {
+	client := &http.Client{Timeout: 30 * time.Second}
+	if resolver != nil {
+		client.Transport = controlPlaneTransport(resolver)
 	}
+	return &WGRegistrar{client: client, resolver: resolver}
 }
 
 // RegisterDevice registra un dispositivo anónimo contra Cloudflare, habilita

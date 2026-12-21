@@ -116,6 +116,15 @@ valores de abajo.
 | `stack` | `ipv6` | Pila de egress. `masque` / `ipv6` / `warp` usan el pool MASQUE (QUIC) — hoy equivalentes, con `ipv6` conservado por compatibilidad con configs v0.1.x y por su garantía solo IPv6 (rechaza IPv4, sin fallback, sale sólo por direcciones IPv6 dedicadas). `wireguard` usa el túnel WG en userspace (UDP 2408) como opt-in explícito |
 | `health_path` | `/health` | Ruta del endpoint de salud. Debe empezar con `/` |
 | `log_path` | *(junto al binario)* | Dónde se espejan los logs (`warp-minimal.log` junto al ejecutable por defecto). Conviene ruta absoluta si el directorio de instalación no es escribible |
+| `dns` | *(resolver del sistema)* | `host:puerto` literal del servidor DNS al que van todas las consultas salientes: registro, inscripción MASQUE y cada destino de `CONNECT`. Existe porque un build con `CGO_ENABLED=0` (todos los releases publicados) resuelve por `/etc/resolv.conf`, que algunos hosts no tienen. Vacío deja el resolver del sistema, o sea el comportamiento de siempre; el flag `-dns` pisa esta clave |
+
+> **¿Host sin `/etc/resolv.conf`?** (Android/Termux, contenedores mínimos) Un
+> build con `CGO_ENABLED=0` resuelve por `/etc/resolv.conf` y muere en el
+> registro con `dial tcp: lookup api.cloudflareclient.com ... connection
+> refused`: el túnel nunca sube. Poné `dns` en un `host:puerto` literal (o pasá
+> `-dns`) y todas las consultas salientes van a ese servidor, sin cgo y sin NDK.
+> **No hay asset de release para Android**: en Android se compila desde el
+> código; un asset `linux_arm64` es Linux, no Android.
 
 ### Cómo sobrescribir valores
 

@@ -48,7 +48,7 @@ const (
 // NewMasqueTunnel builds a MASQUE (QUIC Connect-IP) WARP exit and bridges it
 // to the local gVisor netstack, replacing the (ISP-blocked) WireGuard path.
 // Enrollment data (DeviceID/Token) must come from RegisterDevice.
-func NewMasqueTunnel(ctx context.Context, cfg WireGuardConfig, endpoint string) (*Tunnel, error) {
+func NewMasqueTunnel(ctx context.Context, cfg WireGuardConfig, endpoint string, resolver *net.Resolver) (*Tunnel, error) {
 	if cfg.DeviceID == "" || cfg.Token == "" {
 		return nil, fmt.Errorf("masque enrollment requires a registered device (missing id/token)")
 	}
@@ -83,7 +83,7 @@ func NewMasqueTunnel(ctx context.Context, cfg WireGuardConfig, endpoint string) 
 
 	// 2. Enroll the EC key (PATCH /reg/<id>, tunnel_type=masque) and refresh
 	// the interface addresses Cloudflare assigned for this masque device.
-	v4, v6, epV4, epV6, err := EnrollAndAddresses(ctx, cfg.DeviceID, cfg.Token, pubDER)
+	v4, v6, epV4, epV6, err := EnrollAndAddresses(ctx, cfg.DeviceID, cfg.Token, pubDER, resolver)
 	if err != nil {
 		return nil, fmt.Errorf("enroll masque key: %w", err)
 	}
@@ -166,6 +166,7 @@ func NewMasqueTunnel(ctx context.Context, cfg WireGuardConfig, endpoint string) 
 		stack:       stackS,
 		ep:          epCh,
 		defaultIPv6: cfg.ClientIPv6 != "",
+		resolver:    resolver,
 	}
 
 	// Outbound: netstack -> masque datagrams.

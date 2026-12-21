@@ -26,6 +26,11 @@ type Config struct {
 	// LogPath forwards every log line (including exact failure details)
 	// to this file in addition to stdout. Appended, created if missing.
 	LogPath string `json:"log_path"`
+	// DNS is the host:port of the DNS server every outbound lookup must use
+	// (registration, enrollment, CONNECT targets). Empty keeps the platform
+	// resolver. It exists because a CGO_ENABLED=0 build resolves through
+	// /etc/resolv.conf, which hosts like Android/Termux do not have.
+	DNS string `json:"dns"`
 }
 
 // buildVersion identifies the binary. It must move whenever new code could be
@@ -50,6 +55,16 @@ var (
 // algo de hace tres horas" sin pegarle a /health.
 func versionLine() string {
 	return "warp-minimal " + buildVersion + " (" + buildCommit + ")"
+}
+
+// dnsFlagValue resolves the -dns override against the config file. The flag wins
+// only when it is set, so an unset flag never erases a configured value and an
+// unconfigured binary keeps the platform resolver.
+func dnsFlagValue(cfg *Config, flagValue string) string {
+	if flagValue == "" {
+		return cfg.DNS
+	}
+	return flagValue
 }
 
 // Built-in defaults. They mirror config.example.json exactly (guarded by
@@ -87,6 +102,7 @@ func main() {
 	configPath := flag.String("config", "config.json", "Path to config file")
 	version := flag.Bool("version", false, "Print version and exit")
 	printConfig := flag.Bool("print-config", false, "Print the effective config as JSON and exit")
+	dnsFlag := flag.String("dns", "", "DNS server host:port for every outbound lookup (empty: platform resolver)")
 	flag.Parse()
 
 	if *version {
@@ -98,6 +114,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("load config: %v", err)
 	}
+
+	// -dns wins over the config file, but only when set: an unset flag leaves
+	// whatever the file said (and its empty default) untouched.
+	cfg.DNS = dnsFlagValue(cfg, *dnsFlag)
 
 	if *printConfig {
 		out, err := formatConfig(cfg)
@@ -134,20 +154,29 @@ func main() {
 	log.Printf("config: %s", describeConfigSource(*configPath, configFileExists(*configPath)))
 	log.Printf("config: stack=%s pool=%d listen=%s health=%s", cfg.Stack, cfg.PoolSize, cfg.Listen, cfg.HealthPath)
 
+	resolver, err := warp.NewResolver(cfg.DNS)
+	if err != nil {
+		log.Fatalf("config: dns: %v", err)
+	}
+	if resolver != nil {
+		log.Printf("config: dns=%s (every outbound lookup uses this server)", cfg.DNS)
+	}
+
 	stackLabel, useMasque := stackFamily(cfg.Stack)
 	var pool appPool
 	var egressPool warp.EgressPool
 	if useMasque {
-		p, err := warp.NewPool(warp.PoolConfig{PoolSize: cfg.PoolSize})
+		p, err := warp.NewPool(warp.PoolConfig{PoolSize: cfg.PoolSize, Resolver: resolver})
 		if err != nil {
 			log.Fatalf("create warp pool: %v", err)
 		}
 		pool, egressPool = p, warp.MasquePoolEgress(p)
 	} else {
-		reg := warp.NewWGRegistrar()
+		reg := warp.NewWGRegistrar(resolver)
 		p, err := warp.NewWGPool(warp.PoolConfig{
 			PoolSize: cfg.PoolSize,
 			Stack:    cfg.Stack,
+			Resolver: resolver,
 		}, reg)
 		if err != nil {
 			log.Fatalf("create warp pool: %v", err)

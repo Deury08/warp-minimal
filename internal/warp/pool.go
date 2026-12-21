@@ -525,13 +525,13 @@ func (p *Pool) createExit(ctx context.Context) (*Exit, error) {
 	ctx, cancel := context.WithTimeout(ctx, registrationTimeout)
 	defer cancel()
 
-	cfg, err := RegisterDevice(ctx)
+	cfg, err := RegisterDevice(ctx, p.config.Resolver)
 	if err != nil {
 		return nil, fmt.Errorf("register device: %w", err)
 	}
 
 	// MASQUE is the default egress (WireGuard is DPI-blocked on many ISPs).
-	tunnel, err := NewMasqueTunnel(ctx, cfg, "")
+	tunnel, err := NewMasqueTunnel(ctx, cfg, "", p.config.Resolver)
 	if err != nil {
 		return nil, fmt.Errorf("create masque tunnel: %w", err)
 	}

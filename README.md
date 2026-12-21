@@ -94,8 +94,8 @@ The userspace WireGuard stack (UDP 2408, 25s keepalive) remains available as
    streams finish (best effort, 120s cap), and only that exit is re-enrolled. The
    others keep serving, so unlike `/recycle` no in-flight stream is cut and only
    one enrollment is burned. Answers `202` (a swap is in flight), `409
-   {"ok":false,"reason":"no_standby"}` when degrading the target would leave no
-   usable exit, `404 {"ok":false,"reason":"unknown_exit"}`, `405` for non-POST.
+   {"ok":false,"error":"no_standby"}` when degrading the target would leave no
+   usable exit, `404 {"ok":false,"error":"unknown_exit"}`, `405` for non-POST.
 
 ---
 
@@ -154,6 +154,15 @@ The binary ships with working defaults. **No config file is required**: with no
 | `stack` | `ipv6` | Egress stack. `masque` / `ipv6` / `warp` all select the MASQUE (QUIC) pool — equivalent today, with `ipv6` kept for v0.1.x configs and for its IPv6-only guarantee (rejects IPv4, no fallback, exits only through dedicated IPv6 addresses). `wireguard` selects the userspace WG tunnel (UDP 2408) as an explicit opt-in |
 | `health_path` | `/health` | Health endpoint path. Must start with `/` |
 | `log_path` | *(next to the binary)* | Where log lines are mirrored (`warp-minimal.log` beside the executable by default). Use an absolute path when the install directory is not writable |
+| `dns` | *(platform resolver)* | Literal `host:port` of the DNS server every outbound lookup must use: registration, MASQUE enrollment, and every `CONNECT` target. It exists because a `CGO_ENABLED=0` build (every published release) resolves through `/etc/resolv.conf`, which some hosts do not have. Empty keeps the system resolver, i.e. today's behaviour; the `-dns` flag overrides this key |
+
+> **Host without `/etc/resolv.conf`?** (Android/Termux, minimal containers) A
+> `CGO_ENABLED=0` build resolves through `/etc/resolv.conf` and fails at
+> registration with `dial tcp: lookup api.cloudflareclient.com ... connection
+> refused` — the tunnel never comes up. Set `dns` to a literal `host:port` (or
+> pass `-dns`) and every outbound lookup goes to that server instead, with no
+> cgo and no NDK. There is **no Android release asset**: on Android, build from
+> source; a `linux_arm64` asset is Linux, not Android.
 
 ### Overriding values
 
@@ -173,6 +182,7 @@ The file is an **override**, not a requirement:
 ```bash
 ./warp-minimal -print-config        # effective config as JSON (defaults, or defaults + file)
 ./warp-minimal -config my.json      # override from a file
+./warp-minimal -dns 1.1.1.1:53      # every outbound lookup goes to this DNS server
 ./warp-minimal -version             # warp-minimal v0.4.0 (<short commit>)
 ```
 
