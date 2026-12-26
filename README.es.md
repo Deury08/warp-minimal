@@ -53,7 +53,8 @@ El stack WireGuard en userspace (UDP 2408, keepalive 25s) permanece disponible c
 4. **CONNECT-IP** — variante no-RFC de Cloudflare: protocolo de solicitud `cf-connect-ip`, autoridad `cloudflareaccess.com` (plantilla URI), y críticamente — un encabezado `User-Agent` **explícitamente vacío** en el CONNECT extendido (coincidiendo con el cliente oficial).
 5. **IP crudo sobre datagramas** — prefijo de ID de contexto `0` (manejado por el fork `connect-ip-go` de `Diniboy1123/connect-ip-go`).
 6. **gVisor netstack** — el mismo stack TCP/IP en userspace de antes puentea paquetes en ambas direcciones. La inyección inbound **requiere** `PacketBufferOptions{ReserveHeaderBytes}` **y** cargas útiles construidas con `buffer.NewViewWithData()` — un `NewView` + `copy` simple descarta silenciosamente el chunk y el stack marca cada paquete como `malformed` (cubierto por la prueba de regresión `inject_test.go`).
-7. **Rotación del pool** — fallos de salida (sesión QUIC muerta, errores de dial) disparan el hook `Tunnel.SetOnDead` → `Pool.Fail` → auto-reemplazo con registro nuevo (`Close()` intencional nunca lo dispara). Un registro fallido reintenta en lugar de abandonar el pool; `POST /swap` opera una sola salida y por defecto es make-before-break: marca la vieja `draining`, enrola el reemplazo mientras los streams vivos de la vieja terminan (tope 120 s) y recién entonces la retira; si el enrolamiento falla el swap aborta y la vieja sigue sirviendo. `"mode":"drain-then-enroll"` conserva la secuencia anterior (drenar primero, re-inscribir en el lugar); un modo desconocido responde `400 invalid_mode`. Un segundo swap sobre la misma salida responde `409 swap_in_progress` y swaps sobre salidas distintas corren en paralelo. `POST /recycle` es un fan-out concurrente de swaps make-before-break por salida sobre todo el pool.
+7. **Membresía en caliente** — `POST /exits` (body opcional `{"count": N}`, default 1) agranda la membresía deseada y responde `202 {"ok":true,"requested":N,"desired":M}`; las salidas nuevas las inscribe el reconciliador de forma asíncrona y aparecen en el estado cuando están arriba. `DELETE /exit/<id>` saca una salida drenando primero sus streams vivos (tope 120 s) salvo `?drain=false`, que corta sólo los streams de esa salida; responde `202 {"ok":true,"removed":"<id>","desired":M}`. Rechazos: `404 unknown_exit`, `409 no_standby` (última salida usable / último lugar deseado), `409 op_in_progress` (la salida ya tiene un swap/recycle/remove en curso), `500 state_write_failed` (falló el guardado, pool sin cambios). La membresía persiste en `membership.json` junto al config cargado (override `membership_file`): sólo `{version, stack, desired, standby}`, sin secretos, escritura atómica antes de mutar memoria; al arrancar, un archivo válido manda con su `desired` sobre `pool_size`, y uno ausente o inválido se ignora con un log de una línea sin bloquear el arranque. `/health` suma las claves aditivas `desired` y `starting` y el estado `removing` (precedencia `removing > draining > cooldown > starting > in_use > healthy`); `capabilities.exit_control` suma `add: true` y `remove: true`.
+8. **Rotación del pool** — fallos de salida (sesión QUIC muerta, errores de dial) disparan el hook `Tunnel.SetOnDead` → `Pool.Fail` → auto-reemplazo con registro nuevo (`Close()` intencional nunca lo dispara). Un registro fallido reintenta en lugar de abandonar el pool; `POST /swap` opera una sola salida y por defecto es make-before-break: marca la vieja `draining`, enrola el reemplazo mientras los streams vivos de la vieja terminan (tope 120 s) y recién entonces la retira; si el enrolamiento falla el swap aborta y la vieja sigue sirviendo. `"mode":"drain-then-enroll"` conserva la secuencia anterior (drenar primero, re-inscribir en el lugar); un modo desconocido responde `400 invalid_mode`. Un segundo swap sobre la misma salida responde `409 swap_in_progress` y swaps sobre salidas distintas corren en paralelo. `POST /recycle` es un fan-out concurrente de swaps make-before-break por salida sobre todo el pool.
 
 ---
 
@@ -117,6 +118,7 @@ valores de abajo.
 | `health_path` | `/health` | Ruta del endpoint de salud. Debe empezar con `/` |
 | `log_path` | *(junto al binario)* | Dónde se espejan los logs (`warp-minimal.log` junto al ejecutable por defecto). Conviene ruta absoluta si el directorio de instalación no es escribible |
 | `dns` | *(resolver del sistema)* | `host:puerto` literal del servidor DNS al que van todas las consultas salientes: registro, inscripción MASQUE y cada destino de `CONNECT`. Existe porque un build con `CGO_ENABLED=0` (todos los releases publicados) resuelve por `/etc/resolv.conf`, que algunos hosts no tienen. Vacío deja el resolver del sistema, o sea el comportamiento de siempre; el flag `-dns` pisa esta clave |
+| `membership_file` | *(junto al config)* | Ruta del archivo de estado de membresía (`membership.json` en el directorio del config por defecto). Un archivo válido manda con su `desired` sobre `pool_size` al arrancar; borralo para volver al config |
 
 > **¿Host sin `/etc/resolv.conf`?** (Android/Termux, contenedores mínimos) Un
 > build con `CGO_ENABLED=0` resuelve por `/etc/resolv.conf` y muere en el
@@ -222,8 +224,11 @@ Respuesta esperada:
 
 Cada entrada de `exits` tiene forma fija, `<id completo> (<estado>, served=N, streams=N)`,
 sin campos opcionales. Los estados son `starting`, `healthy`, `in_use`, `draining`,
-`cooldown`; `draining` gana sobre `cooldown`, así que una salida en pleno swap sigue
-visible aunque su túnel muera a mitad del swap.
+`removing`, `cooldown`, con precedencia `removing > draining > cooldown >
+starting > in_use > healthy`; `draining` gana sobre `cooldown`, así que una
+salida en pleno swap sigue visible aunque su túnel muera a mitad del swap.
+`/health` trae además las claves aditivas `desired` (membresía buscada) y
+`starting` (inscripciones en curso).
 
 > Los ids son completos: dos enrolamientos hechos segundos aparte comparten los
 > primeros dígitos hex, así que un prefijo truncado no distingue una rotación de
@@ -332,7 +337,7 @@ curl http://127.0.0.1:8789/exit/warp-18e5118a93b5c804
 | Campo | Significado |
 |-------|-------------|
 | `id` | Id completo de la salida, con forma `warp-<hex>` |
-| `state` | Exactamente uno de `healthy`, `in_use`, `draining`, `cooldown`, `starting` |
+| `state` | Exactamente uno de `healthy`, `in_use`, `draining`, `removing`, `cooldown`, `starting` |
 | `served` | Túneles `CONNECT` que estableció esta salida. Monótono por salida y nunca se resetea |
 | `streams` | Flujos TCP en vuelo por esta salida ahora mismo (las salidas se comparten) |
 | `created_at` | Cuándo se inscribió la salida, epoch en segundos |
@@ -358,13 +363,19 @@ Reglas contra las que un consumidor tiene que programar:
   salida elegible que ya lleva flujos informa `in_use`; son variantes de lo mismo,
   y ninguna es un sondeo de alcanzabilidad: el tráfico por una salida `healthy`
   puede fallar igual en el upstream.
-- `state` es exactamente uno de `healthy`, `in_use`, `draining`, `cooldown`,
-  `starting`. `draining` gana sobre `cooldown`, así que una salida en swap sigue
-  visible como `draining` aunque su túnel muera a mitad del swap.
+- `state` es exactamente uno de `healthy`, `in_use`, `draining`, `removing`,
+  `cooldown`, `starting`, con precedencia `removing > draining > cooldown >
+  starting > in_use > healthy`. `draining` gana sobre `cooldown`, así que una
+  salida en swap sigue visible como `draining` aunque su túnel muera a mitad del
+  swap.
+- **Métodos**: `/exits` acepta `GET` (hechos) y `POST` (alta); `/exit/<id>`
+  acepta `GET` (hechos) y `DELETE` (baja). Cualquier otro método responde `405`;
+  `POST /exits` y `DELETE /exit/<id>` responden `501` en un pool sin los verbos
+  de membresía (sin `capabilities.exit_control.add` / `.remove`).
 - **`/exit/<id>` con un id desconocido responde `404` con body de texto plano,
   `404 page not found`.** Leé el código de estado, no el body: un chequeo que
   mira el body va a leer una ruta ausente como éxito.
-- **Un método distinto de `GET` sobre `/exits` o `/exit/<id>` responde `405`**
+- **Un método distinto de los declarados sobre `/exits` o `/exit/<id>` responde `405`**
   (`method not allowed; use GET`).
 - **Un stack sin esta capacidad responde `404`, no `500`**, en ambas rutas y para
   cualquier método — chequeá `capabilities.exits` en `/health` en vez de
@@ -456,6 +467,7 @@ con uno en curso.
 ## Registro de cambios
 
 ### Sin publicar
+- **Membresía en caliente (`POST /exits`, `DELETE /exit/<id>`)**: el pool mantiene una membresía deseada que sobrevive reinicios (`membership.json`, escritura atómica antes de mutar memoria, validación estricta, inválido/ausente cae a `pool_size` con un log de una línea). Altas y bajas son asíncronas como `/swap`, drenan (o cortan con `?drain=false`) sólo la salida afectada sin tocar las demás; rechazos `404 unknown_exit`, `409 no_standby`, `409 op_in_progress`, `500 state_write_failed`. `/health` suma `desired`, `starting`, el estado `removing` y `capabilities.exit_control.add/remove`
 - **`POST /swap` pasa a make-before-break por defecto**: el reemplazo se enrola antes de retirar la salida vieja, y la vieja se cierra recién cuando sus streams vivos drenan (tope 120 s); si el enrolamiento falla, el swap aborta y la vieja sigue sirviendo, así el pool no pierde capacidad por un swap fallido. `"mode":"drain-then-enroll"` conserva la secuencia previa (drenar primero), un modo desconocido responde `400 {"ok":false,"error":"invalid_mode"}` y `/recycle` reparte el mismo swap make-before-break sobre todas las salidas
 - **`/health` declara `capabilities.exit_control.swap_modes`**: `capabilities.exits` sigue siendo el booleano exacto `true` (un objeto ahí apagaría el routing preferido de los relays actuales) y los verbos nuevos se anuncian en la clave hermana `exit_control`; ausente = legacy
 - **Operaciones por salida en paralelo**: `/swap` y `/recycle` se registran como una op por salida, así que dos swaps sobre salidas distintas corren a la vez; un segundo swap sobre la misma salida responde `409 {"ok":false,"error":"swap_in_progress"}`. `/recycle` pasa a ser un fan-out concurrente de swaps por salida: cada salida drena sus streams vivos (tope 120 s) antes de re-inscribirse, en lugar de cortarlos de inmediato, y una salida con una op en curso se saltea sin duplicarse. El formato de `exits[]`, las claves de `/health` y el contrato de `/recycle` (`202`, `recycling`, `started`, `ok == started`) no cambian

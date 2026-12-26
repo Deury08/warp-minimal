@@ -15,15 +15,19 @@ type fakeFactsPool struct {
 	facts []warp.ExitFact
 }
 
-func (fakeFactsPool) Status() map[string]any          { return map[string]any{"ok": true} }
+func (fakeFactsPool) Status() map[string]any             { return map[string]any{"ok": true} }
 func (fakeFactsPool) RecycleAll() (bool, map[string]any) { return false, map[string]any{} }
-func (fakeFactsPool) Close()                          {}
+func (fakeFactsPool) Close()                             {}
 
 func (f fakeFactsPool) ExitFacts(context.Context) []warp.ExitFact { return f.facts }
 
 func (f fakeFactsPool) Swap(string, string) (bool, map[string]any, string) {
 	return false, map[string]any{}, ""
 }
+
+func (f fakeFactsPool) AddExits(int) (int, int, string) { return 0, 0, "" }
+
+func (f fakeFactsPool) RemoveExit(string, bool) (int, string) { return 0, "" }
 
 func (f fakeFactsPool) ExitFact(_ context.Context, id string) (warp.ExitFact, bool) {
 	for _, fact := range f.facts {
@@ -38,9 +42,9 @@ func (f fakeFactsPool) ExitFact(_ context.Context, id string) (warp.ExitFact, bo
 // WireGuard stack: the fact endpoints must report 404, not a broken response.
 type plainPool struct{}
 
-func (plainPool) Status() map[string]any              { return map[string]any{} }
-func (plainPool) RecycleAll() (bool, map[string]any)  { return false, map[string]any{} }
-func (plainPool) Close()                              {}
+func (plainPool) Status() map[string]any             { return map[string]any{} }
+func (plainPool) RecycleAll() (bool, map[string]any) { return false, map[string]any{} }
+func (plainPool) Close()                             {}
 
 // neverProxy fails the test if the fallback proxy is reached: the fact/
 // health/verb routes must all be matched by the mux before it.
@@ -160,11 +164,16 @@ func TestExitHandlerEmptyIDIs404(t *testing.T) {
 func TestFactEndpointsRejectNonGET(t *testing.T) {
 	h := factsHandler(t, fakeFactsPool{facts: sampleFacts()})
 
-	for _, path := range []string{"/exits", "/exit/warp-18e7cb21a5cbd555"} {
+	// GET/POST on /exits and GET/DELETE on /exit/<id> are the contract; any
+	// other method still answers 405.
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPut, "/exits"},
+		{http.MethodPost, "/exit/warp-18e7cb21a5cbd555"},
+	} {
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, nil))
+		h.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
 		if rec.Code != http.StatusMethodNotAllowed {
-			t.Fatalf("%s: status = %d, want 405", path, rec.Code)
+			t.Fatalf("%s %s: status = %d, want 405", tc.method, tc.path, rec.Code)
 		}
 	}
 }
