@@ -21,6 +21,10 @@ func (fakeFactsPool) Close()                          {}
 
 func (f fakeFactsPool) ExitFacts(context.Context) []warp.ExitFact { return f.facts }
 
+func (f fakeFactsPool) Swap(string, string) (bool, map[string]any, string) {
+	return false, map[string]any{}, ""
+}
+
 func (f fakeFactsPool) ExitFact(_ context.Context, id string) (warp.ExitFact, bool) {
 	for _, fact := range f.facts {
 		if fact.ID == id {

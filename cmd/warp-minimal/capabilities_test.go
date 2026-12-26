@@ -34,6 +34,36 @@ func TestHealthDeclaresExitsCapability(t *testing.T) {
 	}
 }
 
+// TestHealthDeclaresExitControlWithoutBreakingExits pins S14: capabilities.exits
+// stays the exact boolean true (an object there turns preferred routing off on
+// current relays) and the new verbs are declared in the sibling exit_control.
+func TestHealthDeclaresExitControlWithoutBreakingExits(t *testing.T) {
+	h := factsHandler(t, fakeFactsPool{facts: sampleFacts()})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode /health: %v", err)
+	}
+	caps, ok := body["capabilities"].(map[string]any)
+	if !ok {
+		t.Fatalf("/health.capabilities missing: %s", rec.Body.String())
+	}
+	if got, ok := caps["exits"].(bool); !ok || !got {
+		t.Fatalf("capabilities.exits = %v, want exact boolean true", caps["exits"])
+	}
+	ctrl, ok := caps["exit_control"].(map[string]any)
+	if !ok {
+		t.Fatalf("capabilities.exit_control missing: %s", rec.Body.String())
+	}
+	modes, ok := ctrl["swap_modes"].([]any)
+	if !ok || len(modes) != 2 || modes[0] != "make-before-break" || modes[1] != "drain-then-enroll" {
+		t.Fatalf("exit_control.swap_modes = %v, want [make-before-break drain-then-enroll]", ctrl["swap_modes"])
+	}
+}
+
 // TestHealthOmitsCapabilityWithoutFacts covers the other half of the contract:
 // a build that does not serve /exits must OMIT the key, not send false. Absence
 // is what keeps an old binary from being able to lie about what it supports.

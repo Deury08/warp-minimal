@@ -42,11 +42,23 @@ const (
 	opRecycle exitOpKind = "recycle"
 )
 
+// Swap modes accepted by POST /swap. An empty mode means the default,
+// SwapModeMakeBeforeBreak.
+const (
+	SwapModeMakeBeforeBreak = "make-before-break"
+	SwapModeDrainThenEnroll = "drain-then-enroll"
+)
+
+func validSwapMode(mode string) bool {
+	return mode == "" || mode == SwapModeMakeBeforeBreak || mode == SwapModeDrainThenEnroll
+}
+
 // exitOp is one in-flight operation over a single exit. Ops live per exit, so
 // two different exits can be swapped at the same time while the same exit never
 // carries two operations.
 type exitOp struct {
 	kind   exitOpKind
+	mode   string
 	target *Exit
 }
 
@@ -206,9 +218,18 @@ func (p *Pool) Fail(exit *Exit, reason string) {
 	}
 	exit.streams = 0
 	exit.Cooldown = time.Now().Add(cooldownDuration)
+	// A make-before-break swap already carries its own replacement enrollment:
+	// suppressing the auto-replace keeps a dead target from racing a second
+	// enrollment for the same seat. The swap goroutine retires the target once
+	// its (now empty) drain completes, or heals the pool if its own enrollment
+	// fails.
+	op := p.ops[exit]
+	mbb := op != nil && op.kind == opSwap && (op.mode == "" || op.mode == SwapModeMakeBeforeBreak)
 	p.recountLocked()
+	if !mbb {
+		go p.replaceExit(exit)
+	}
 	log.Printf("WARP exit %s failed: %s (cooldown %v)", exit.ID, reason, cooldownDuration)
-	go p.replaceExit(exit)
 }
 
 // fill is the single reconciler that keeps pool_size exits enrolled. It never
@@ -290,6 +311,16 @@ func (p *Pool) addExit(exit *Exit) {
 	log.Printf("WARP exit %s ready at %s", exit.ID, exit.IPv6)
 }
 
+// containsLocked reports whether exit is still one of the pool's exits. p.mu held.
+func (p *Pool) containsLocked(exit *Exit) bool {
+	for _, e := range p.exits {
+		if e == exit {
+			return true
+		}
+	}
+	return false
+}
+
 // closedLocked reports whether Close has already run. Call it with p.mu held.
 func (p *Pool) closedLocked() bool {
 	select {
@@ -304,7 +335,7 @@ func (p *Pool) replaceExit(failed *Exit) {
 	// Dedup guard: Fail + concurrent RecycleAll must not stack two retry
 	// loops for the same exit.
 	p.mu.Lock()
-	if p.retrying[failed] {
+	if p.retrying[failed] || !p.containsLocked(failed) {
 		p.mu.Unlock()
 		return
 	}
@@ -441,7 +472,10 @@ func (p *Pool) hasStandbyLocked(target *Exit) bool {
 // "swap_in_progress" while a swap on a different exit runs in parallel. Returns
 // a reason of "unknown_exit", "no_standby" or "swap_in_progress" when nothing
 // ran.
-func (p *Pool) Swap(targetID string) (started bool, status map[string]any, reason string) {
+func (p *Pool) Swap(targetID, mode string) (started bool, status map[string]any, reason string) {
+	if !validSwapMode(mode) {
+		return false, p.Status(), "invalid_mode"
+	}
 	p.mu.Lock()
 	var target *Exit
 	if targetID == "" {
@@ -487,25 +521,36 @@ func (p *Pool) Swap(targetID string) (started bool, status map[string]any, reaso
 	}
 
 	target.draining = true
-	p.ops[target] = &exitOp{kind: opSwap, target: target}
+	p.ops[target] = &exitOp{kind: opSwap, mode: mode, target: target}
 	p.recountLocked()
 	s := p.statusLocked()
 	s["target"] = target.ID
 	p.mu.Unlock()
 
-	log.Printf("WARP swap requested for %s: draining before re-enrolling that exit only", target.ID)
+	log.Printf("WARP swap requested for %s (mode=%s)", target.ID, effectiveSwapMode(mode))
 	go p.completeOp(target)
 	return true, s, ""
 }
 
-// completeOp finishes one per-exit operation: drain the target (bounded by
-// drainTimeout), re-enroll only that exit, then drop the op so the exit can be
-// operated again. The op lives per exit, so other exits keep running their own.
+// effectiveSwapMode resolves the mode an op runs with: an empty mode is the
+// default, make-before-break.
+func effectiveSwapMode(mode string) string {
+	if mode == "" {
+		return SwapModeMakeBeforeBreak
+	}
+	return mode
+}
+
+// completeOp finishes one per-exit operation. Make-before-break (the default)
+// enrolls the replacement first and retires the old exit after it drains;
+// drain-then-enroll retires first and re-enrolls in place. The op lives per
+// exit, so other exits keep running their own.
 func (p *Pool) completeOp(target *Exit) {
 	p.mu.Lock()
-	kind := opSwap
-	if op := p.ops[target]; op != nil {
-		kind = op.kind
+	op := p.ops[target]
+	kind, mode := opSwap, ""
+	if op != nil {
+		kind, mode = op.kind, op.mode
 	}
 	p.mu.Unlock()
 
@@ -520,12 +565,86 @@ func (p *Pool) completeOp(target *Exit) {
 		}
 	}()
 
+	if effectiveSwapMode(mode) == SwapModeMakeBeforeBreak {
+		p.swapMakeBeforeBreak(target)
+		return
+	}
+
 	if !p.waitDrained(target) {
 		log.Printf("WARP pool closed: swap for %s aborted", target.ID)
 		return
 	}
 	log.Printf("WARP swap for %s: drained, re-enrolling that exit only", target.ID)
 	p.replaceExit(target)
+}
+
+// swapMakeBeforeBreak admits a freshly enrolled replacement BEFORE retiring the
+// target, so a live stream keeps its tunnel until the new exit is already up.
+// The target is already draining (no new requests), the other exits cover
+// capacity while the replacement registers, and a failed enrollment aborts the
+// swap without touching the old exit.
+func (p *Pool) swapMakeBeforeBreak(target *Exit) {
+	ctx, cancel := context.WithTimeout(context.Background(), registrationTimeout)
+	replacement, err := p.buildExit(ctx)
+	cancel()
+	if err != nil {
+		p.abortSwap(target, err)
+		return
+	}
+
+	p.mu.Lock()
+	if p.closedLocked() {
+		p.mu.Unlock()
+		if replacement.Tunnel() != nil {
+			replacement.Tunnel().Close()
+		}
+		return
+	}
+	p.exits = append(p.exits, replacement)
+	p.recountLocked()
+	p.mu.Unlock()
+	log.Printf("WARP swap for %s: replacement %s ready; draining the old exit", target.ID, replacement.ID)
+
+	if !p.waitDrained(target) {
+		return
+	}
+	p.retireExit(target)
+}
+
+// abortSwap puts the target back into service when the replacement could not be
+// enrolled: its tunnel is intact, so the swap simply does not happen. If the
+// target died during the attempt its cooldown stays and the normal replacement
+// path heals the pool.
+func (p *Pool) abortSwap(target *Exit, err error) {
+	p.mu.Lock()
+	failed := !target.Cooldown.IsZero()
+	if !failed {
+		target.draining = false
+	}
+	p.recountLocked()
+	p.mu.Unlock()
+	log.Printf("WARP swap for %s aborted, replacement enrollment failed: %v", target.ID, err)
+	if failed {
+		go p.replaceExit(target)
+	}
+}
+
+// retireExit closes the drained target and drops it from the pool, leaving its
+// already-enrolled replacement in place.
+func (p *Pool) retireExit(target *Exit) {
+	if target.Tunnel() != nil {
+		target.Tunnel().Close()
+	}
+	p.mu.Lock()
+	for i, e := range p.exits {
+		if e == target {
+			p.exits = append(p.exits[:i], p.exits[i+1:]...)
+			break
+		}
+	}
+	p.recountLocked()
+	p.mu.Unlock()
+	log.Printf("WARP exit retired after swap: %s", target.ID)
 }
 
 // waitDrained blocks until target has no live streams, the drain deadline passes

@@ -89,17 +89,24 @@ The userspace WireGuard stack (UDP 2408, 25s keepalive) remains available as
    /recycle` forces an idempotent pool-wide recycle, and `POST /swap` rotates
    exactly one exit. `CONNECT` replies carry `X-Warp-Exit: <full id>` so a caller
    can tell which exit served a request and swap just that one.
-8. **Per-exit swap** — `POST /swap` (body optional: `{"exit":"warp-<full id>"}`)
-   marks one exit as `draining`: it stops being handed to new requests, its live
-   streams finish (best effort, 120s cap), and only that exit is re-enrolled. The
-   others keep serving, so no in-flight stream is cut and only one enrollment is
-   burned. Operations are per exit: two swaps on different exits run in
-   parallel, and a second swap on the same exit answers `409
+8. **Per-exit swap** — `POST /swap` (body optional: `{"exit":"warp-<full id>",
+   "mode":"make-before-break|drain-then-enroll"}`) rotates one exit without
+   touching the others. The default mode is **make-before-break**: the target is
+   marked `draining` (no new requests), its replacement is enrolled while the old
+   exit still finishes its live streams (120s cap), and the old exit is retired
+   only once those streams drain. If the replacement enrollment fails, the swap
+   aborts and the old exit keeps serving untouched. `"mode":"drain-then-enroll"`
+   keeps the previous sequence (drain the old exit, then re-enroll in place).
+   Operations are per exit: two swaps on different exits run in parallel, and a
+   second swap on the same exit answers `409
    {"ok":false,"error":"swap_in_progress"}`. Answers `202` (a swap is in
    flight), `409 {"ok":false,"error":"no_standby"}` when degrading the target
-   would leave no usable exit, `404 {"ok":false,"error":"unknown_exit"}`, `405`
-   for non-POST. `POST /recycle` fans out the same per-exit swap over every exit,
-   so each one drains its own live streams (120s cap) instead of cutting them
+   would leave no usable exit, `404 {"ok":false,"error":"unknown_exit"}`, `400
+   {"ok":false,"error":"invalid_mode"}`, `405` for non-POST. `/health` declares
+   the supported modes under `capabilities.exit_control.swap_modes` while
+   `capabilities.exits` stays the exact boolean `true`. `POST /recycle` fans out
+   the same make-before-break swap over every exit, so each one enrolls its
+   replacement while its live streams finish (120s cap) instead of cutting them
    immediately.
 
 ---
@@ -601,6 +608,8 @@ protocol notes of [`Diniboy1123/usque`](https://github.com/Diniboy1123/usque)
 - `-version` reports `v0.4.0 (<short commit>)`
 
 ### Unreleased
+- **`POST /swap` defaults to make-before-break**: the replacement is enrolled before the old exit is retired, and the old exit is closed only after its live streams drain (120s cap). If the enrollment fails the swap aborts and the old exit keeps serving, so the pool never loses capacity to a failed swap. `"mode":"drain-then-enroll"` keeps the previous drain-first sequence, an unknown mode answers `400 {"ok":false,"error":"invalid_mode"}`, and `/recycle` fans out the same make-before-break swap across every exit
+- **`/health` declares `capabilities.exit_control.swap_modes`**: `capabilities.exits` stays the exact boolean `true` (an object there would turn preferred routing off in current relays), and the new verbs are announced in the sibling `exit_control` key; absent means legacy
 - **`POST /swap` rotates one exit instead of the whole pool**: the target exit is marked `draining` (no new requests), its live streams finish up to a 120s cap, and only that exit is re-enrolled. `/recycle` fans out the same per-exit swap across every exit, so each drains its own streams instead of cutting them immediately; a swap burns one enrollment instead of one per exit. `409 no_standby` when the swap would leave no usable exit, `404 unknown_exit` for an id the pool does not have
 - **Per-exit operations run in parallel**: `/swap` and `/recycle` are recorded as one op per exit, so two swaps on different exits proceed concurrently; a second swap on the same exit answers `409 {"ok":false,"error":"swap_in_progress"}` and a recycle skips an exit already carrying an op instead of duplicating it
 - **`CONNECT` replies carry `X-Warp-Exit: <full exit id>`**: for HTTPS the proxy only tunnels ciphertext and can never read the upstream status, so the reply is the only place it can attribute a request to an exit. A caller that sees a rate limit can now rotate the exit that caused it
