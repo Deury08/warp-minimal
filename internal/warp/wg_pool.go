@@ -35,6 +35,19 @@ type wgPool struct {
 
 	// closed indica que el pool fue cerrado.
 	closed bool
+
+	// desired es la membresía deseada; membership persiste altas/bajas
+	// (nil = solo memoria).
+	desired    int
+	membership MembershipStore
+	// factory inyecta el registro en tests (nil = newExitWG).
+	factory func(ctx context.Context) (*exitWG, error)
+	// starting cuenta inscripciones en curso.
+	starting int
+	// ops marca exits con un swap en curso; removing marca exits dados de baja
+	// mientras drenan.
+	ops      map[string]bool
+	removing map[string]bool
 }
 
 // NewWGPool construye un pool de exits WireGuard y precarga la mitad del
@@ -43,21 +56,35 @@ func NewWGPool(cfg PoolConfig, reg *WGRegistrar) (*wgPool, error) {
 	if cfg.PoolSize <= 0 {
 		cfg.PoolSize = 2
 	}
+	desired := cfg.Desired
+	if desired <= 0 {
+		desired = cfg.PoolSize
+	}
+	if desired > MaxPoolSize {
+		desired = MaxPoolSize
+	}
+	if cfg.Standby > 0 {
+		log.Printf("WARP WG pool: standby=%d is not supported on wireguard stacks; ignored", cfg.Standby)
+	}
 
 	p := &wgPool{
 		config:         cfg,
 		reg:            reg,
 		exits:          make(map[string]*exitWG),
 		blockCooldowns: make(map[string]time.Time),
+		desired:        desired,
+		membership:     cfg.Membership,
+		ops:            make(map[string]bool),
+		removing:       make(map[string]bool),
 	}
 
 	// Preload: mitad del pool (mínimo 1) caliente antes del primer tráfico.
-	preload := cfg.PoolSize / wgPreloadFraction
+	preload := desired / wgPreloadFraction
 	if preload < wgMinPreload {
 		preload = wgMinPreload
 	}
-	if preload > cfg.PoolSize {
-		preload = cfg.PoolSize
+	if preload > desired {
+		preload = desired
 	}
 
 	ctx := context.Background()
@@ -69,15 +96,31 @@ func NewWGPool(cfg PoolConfig, reg *WGRegistrar) (*wgPool, error) {
 	return p, nil
 }
 
+// enroll crea un exit nuevo (factory en tests, registro real si no).
+func (p *wgPool) enroll(ctx context.Context) (*exitWG, error) {
+	if p.factory != nil {
+		return p.factory(ctx)
+	}
+	return newExitWG(ctx, p.reg)
+}
+
 // addExit crea un exit nuevo, lo registra y lo añade al pool.
 func (p *wgPool) addExit(ctx context.Context) {
-	exit, err := newExitWG(ctx, p.reg)
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.starting++
+	p.mu.Unlock()
+	exit, err := p.enroll(ctx)
+	p.mu.Lock()
+	p.starting--
 	if err != nil {
+		p.mu.Unlock()
 		log.Printf("WARP WG pool: failed to add exit: %v", err)
 		return
 	}
-
-	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		_ = exit.Close()
@@ -85,9 +128,10 @@ func (p *wgPool) addExit(ctx context.Context) {
 	}
 	p.exits[exit.ID()] = exit
 	p.order = append(p.order, exit.ID())
+	total := len(p.exits)
 	p.mu.Unlock()
 
-	log.Printf("WARP WG pool: exit %s added (total=%d)", exit.ID(), p.sizeLocked())
+	log.Printf("WARP WG pool: exit %s added (total=%d)", exit.ID(), total)
 }
 
 // sizeLocked devuelve la cantidad de exits (llamada con mu retenido).
@@ -138,6 +182,7 @@ func (p *wgPool) Acquire(ctx context.Context) (*exitWG, error) {
 				continue // en cooldown
 			}
 			p.nextIdx = (start + i + 1) % n
+			e.acquireStream()
 			p.mu.Unlock()
 			return e, nil
 		}
@@ -147,13 +192,13 @@ func (p *wgPool) Acquire(ctx context.Context) (*exitWG, error) {
 	}
 }
 
-// Release devuelve un exit al pool (no-op para WG: los exits son compartidos
-// y no se consumen por request).
+// Release devuelve un exit al pool: los exits WG son compartidos entre
+// requests, así que sólo se descuenta el stream activo.
 func (p *wgPool) Release(exit *exitWG) {
 	if exit == nil {
 		return
 	}
-	_ = exit
+	exit.releaseStream()
 }
 
 // blockKey devuelve la clave de bloque de egress: /32 para IPv4, /64 para IPv6.
@@ -257,12 +302,15 @@ func (p *wgPool) Status() map[string]any {
 			continue
 		}
 		status := "healthy"
-		if e.IsClosed() {
+		switch {
+		case p.removing[id]:
+			status = "removing"
+		case e.IsClosed():
 			status = "closed"
-		} else if !e.CooldownExpiry().IsZero() && now.Before(e.CooldownExpiry()) {
+		case !e.CooldownExpiry().IsZero() && now.Before(e.CooldownExpiry()):
 			status = "cooldown"
 			cooling++
-		} else {
+		default:
 			healthy++
 		}
 		exits = append(exits, fmt.Sprintf("%s (%s, fails=%d)", id[:min(8, len(id))], status, e.FailCount()))
@@ -270,6 +318,8 @@ func (p *wgPool) Status() map[string]any {
 
 	return map[string]any{
 		"pool_size":      p.config.PoolSize,
+		"desired":        p.desired,
+		"starting":       p.starting,
 		"active":         len(p.exits),
 		"healthy":        healthy,
 		"cooling_down":   cooling,
@@ -341,18 +391,23 @@ func (p *wgPool) statusSnapshotLocked() map[string]any {
 			continue
 		}
 		status := "healthy"
-		if e.IsClosed() {
+		switch {
+		case p.removing[id]:
+			status = "removing"
+		case e.IsClosed():
 			status = "closed"
-		} else if !e.CooldownExpiry().IsZero() && now.Before(e.CooldownExpiry()) {
+		case !e.CooldownExpiry().IsZero() && now.Before(e.CooldownExpiry()):
 			status = "cooldown"
 			cooling++
-		} else {
+		default:
 			healthy++
 		}
 		exits = append(exits, fmt.Sprintf("%s (%s, fails=%d)", id[:min(8, len(id))], status, e.FailCount()))
 	}
 	return map[string]any{
 		"pool_size":      p.config.PoolSize,
+		"desired":        p.desired,
+		"starting":       p.starting,
 		"active":         len(p.exits),
 		"healthy":        healthy,
 		"cooling_down":   cooling,

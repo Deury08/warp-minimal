@@ -134,6 +134,15 @@ The userspace WireGuard stack (UDP 2408, 25s keepalive) remains available as
    usable capacity never drops below `desired`; the reconciler then replenishes
    the reserve in the background. A dead reserve is dropped from the set and
    replaced by a fresh one without touching the membership.
+11. **WireGuard parity** — the WireGuard pool serves the same hot verbs with the
+   same contract and reasons: `exitWG` counts live streams (`Acquire` increments,
+   `Release` decrements) and `/swap` (both modes), `POST /exits` and
+   `DELETE /exit/<id>` work on it, with `desired` persisted in the same
+   `membership.json` (stack-scoped) and `draining`/`removing` behavior matching.
+   WireGuard has no observable exit facts, so `GET /exits` and `GET /exit/<id>`
+   stay 404 and `capabilities.exits` stays absent; `capabilities.exit_control`
+   declares `add`, `remove` and `swap_modes`. `standby` is not supported on
+   WireGuard: a non-zero value is ignored with one log line.
 
 ## Quick Start
 
@@ -654,6 +663,7 @@ protocol notes of [`Diniboy1123/usque`](https://github.com/Diniboy1123/usque)
 - `-version` reports `v0.4.0 (<short commit>)`
 
 ### Unreleased
+- **WireGuard pool parity**: stream counting on `exitWG` (`Acquire`/`Release`) and `Swap`/`AddExits`/`RemoveExit` with the same HTTP contract, reasons and `membership.json` persistence; `capabilities.exit_control` declares `add`/`remove`/`swap_modes` (no `exits` facts, no `standby` on WireGuard)
 - **Hot standby reserves (`standby: N` in config, default `0`)**: the pool keeps `N` enrolled, healthy reserves out of `exits[]`, eligible for no traffic and outside `desired`; a swap or an add promotes a reserve under the lock with no enrollment on the critical path, so capacity never drops below `desired`, and the reconciler replenishes the reserve in the background. A dead reserve is dropped and replaced without touching the membership. `/health` publishes `standby[]` and `capabilities.exit_control.standby`
 - **Hot membership (`POST /exits`, `DELETE /exit/<id>`)**: the pool keeps a desired membership that survives restarts (`membership.json`, atomic write before memory changes, strict validation, invalid/absent falls back to `pool_size` with one log line). Adds and removes are async like `/swap`, drain only the affected exit (or cut it with `?drain=false`) and never touch the others; refusals are `404 unknown_exit`, `409 no_standby`, `409 op_in_progress`, `500 state_write_failed`. `/health` adds `desired`, `starting`, the `removing` state, and `capabilities.exit_control.add/remove`
 - **`POST /swap` defaults to make-before-break**: the replacement is enrolled before the old exit is retired, and the old exit is closed only after its live streams drain (120s cap). If the enrollment fails the swap aborts and the old exit keeps serving, so the pool never loses capacity to a failed swap. `"mode":"drain-then-enroll"` keeps the previous drain-first sequence, an unknown mode answers `400 {"ok":false,"error":"invalid_mode"}`, and `/recycle` fans out the same make-before-break swap across every exit
