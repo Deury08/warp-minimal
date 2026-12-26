@@ -21,13 +21,17 @@ type Exit struct {
 	// is in flight: its live streams keep running, then it is re-enrolled.
 	// Guarded by Pool.mu.
 	draining bool
+	// removing marks an exit being taken out of the membership: it stops serving
+	// new work and is retired (after draining) once its op finishes. Guarded by
+	// Pool.mu.
+	removing bool
 
 	// served counts the CONNECT tunnels this exit established. Monotonic and never
 	// reset, so a client whose HTTP stack hides the CONNECT reply can still
 	// attribute an upstream failure by diffing /health around one attempt: the
 	// exit whose served went up is the one that carried it. Atomic, because the
 	// proxy increments it without holding Pool.mu.
-	served int64
+	served     int64
 	InUseSince time.Time
 	tunnel     *Tunnel
 
@@ -55,6 +59,12 @@ func (e *Exit) DialContext(ctx context.Context, network, addr string) (net.Conn,
 type PoolConfig struct {
 	PoolSize int
 	Stack    string
+	// Desired overrides PoolSize as the initial desired membership (loaded from
+	// membership.json). Zero keeps PoolSize.
+	Desired int
+	// Membership persists add/remove changes. nil keeps membership in memory
+	// only (tests, and stacks without persistence).
+	Membership MembershipStore
 	// Resolver, when set, is used for every outbound hostname lookup: the
 	// control plane (registration, enrollment) and CONNECT targets. nil keeps
 	// the platform resolver, which is today's behaviour for every config that
