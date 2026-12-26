@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -282,7 +283,7 @@ func TestSwapRefusesLastHealthy(t *testing.T) {
 	p := swapPool(t, 1)
 	target := exitAt(p, 0)
 
-	started, status, reason := p.Swap(target.ID)
+	started, status, reason := p.Swap(target.ID, "")
 	if started || reason != "no_standby" {
 		t.Fatalf("Swap on the only usable exit = started %v reason %q; want false/\"no_standby\"", started, reason)
 	}
@@ -299,7 +300,7 @@ func TestSwapRefusesLastHealthy(t *testing.T) {
 func TestSwapUnknownExit(t *testing.T) {
 	p := swapPool(t, 2)
 
-	started, _, reason := p.Swap("warp-does-not-exist")
+	started, _, reason := p.Swap("warp-does-not-exist", "")
 	if started || reason != "unknown_exit" {
 		t.Fatalf("Swap with an unknown id = started %v reason %q; want false/\"unknown_exit\"", started, reason)
 	}
@@ -316,7 +317,7 @@ func TestSwapDrainsThenReplacesOnlyTarget(t *testing.T) {
 	target, standby := exitAt(p, 0), exitAt(p, 1)
 	setStreams(p, target, 1) // a live stream keeps the target draining
 
-	started, status, reason := p.Swap(target.ID)
+	started, status, reason := p.Swap(target.ID, SwapModeDrainThenEnroll)
 	if !started || reason != "" {
 		t.Fatalf("Swap = started %v reason %q; want true and no reason", started, reason)
 	}
@@ -355,10 +356,10 @@ func TestSwapSameExitIsRefusedWhileInFlight(t *testing.T) {
 	target := exitAt(p, 0)
 	setStreams(p, target, 1)
 
-	if started, _, _ := p.Swap(target.ID); !started {
+	if started, _, _ := p.Swap(target.ID, SwapModeDrainThenEnroll); !started {
 		t.Fatal("first swap did not start")
 	}
-	started, status, reason := p.Swap(target.ID)
+	started, status, reason := p.Swap(target.ID, SwapModeDrainThenEnroll)
 	if started {
 		t.Fatal("second swap started while the first one was still draining")
 	}
@@ -405,7 +406,7 @@ func TestSwapReportsAcceptedTarget(t *testing.T) {
 	target := exitAt(p, 0)
 	defer setStreams(p, target, 0)
 
-	started, status, reason := p.Swap(target.ID)
+	started, status, reason := p.Swap(target.ID, SwapModeDrainThenEnroll)
 	if !started || reason != "" {
 		t.Fatalf("Swap = started %v reason %q; want true and no reason", started, reason)
 	}
@@ -424,10 +425,10 @@ func TestSwapTwoExitsInParallel(t *testing.T) {
 	setStreams(p, first, 1)
 	setStreams(p, second, 1)
 
-	if started, _, reason := p.Swap(first.ID); !started || reason != "" {
+	if started, _, reason := p.Swap(first.ID, SwapModeDrainThenEnroll); !started || reason != "" {
 		t.Fatalf("swap first = started %v reason %q; want started", started, reason)
 	}
-	if started, _, reason := p.Swap(second.ID); !started || reason != "" {
+	if started, _, reason := p.Swap(second.ID, SwapModeDrainThenEnroll); !started || reason != "" {
 		t.Fatalf("swap second = started %v reason %q; want started while the first is still draining", started, reason)
 	}
 	// Both targets stay in place while they drain.
@@ -452,11 +453,39 @@ func TestSwapTwoExitsInParallel(t *testing.T) {
 }
 
 // TestRecycleFansOutPerExitAndStaysIdempotent pins S7: /recycle rotates every
-// exit as a per-exit op (each drains on its own), a second call while one is in
-// flight duplicates nothing, and a swap on an exit already being rotated is
-// refused with swap_in_progress.
+// exit as a per-exit swap op that enrolls its replacement before draining the
+// old one, a second call while one is in flight duplicates nothing, and a swap
+// on an exit already being rotated is refused with swap_in_progress.
 func TestRecycleFansOutPerExitAndStaysIdempotent(t *testing.T) {
-	p := swapPool(t, 2)
+	var n atomic.Int64
+	gate := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(gate) }) }
+	factory := func(ctx context.Context) (*Exit, error) {
+		id := n.Add(1)
+		if id > 2 {
+			// Replacement enrollments wait on the gate, so the test can hold
+			// the pool in a deterministic state while every old exit drains.
+			select {
+			case <-gate:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return fakeExit(fmt.Sprintf("warp-gen-%d", id)), nil
+	}
+	p := newPoolWith(PoolConfig{PoolSize: 2}, poolOptions{
+		factory:          factory,
+		fillRetryInitial: time.Millisecond,
+		fillRetryMax:     2 * time.Millisecond,
+		replaceAttempts:  3,
+		replaceInitial:   time.Millisecond,
+		replaceMax:       2 * time.Millisecond,
+	})
+	t.Cleanup(p.Close)
+	t.Cleanup(release) // LIFO: release runs before Close, unblocking enrollments
+	waitActive(t, p, 2)
+
 	first, second := exitAt(p, 0), exitAt(p, 1)
 	setStreams(p, first, 1)
 	setStreams(p, second, 1)
@@ -483,22 +512,39 @@ func TestRecycleFansOutPerExitAndStaysIdempotent(t *testing.T) {
 	}
 
 	// An exit already carrying a recycle op refuses a swap; the empty-target
-	// form never panics when every exit is busy.
-	if started, _, reason := p.Swap(first.ID); started || reason != "swap_in_progress" {
+	// form never panics while no exit is usable.
+	if started, _, reason := p.Swap(first.ID, ""); started || reason != "swap_in_progress" {
 		t.Fatalf("Swap on a recycling exit = started %v reason %q; want swap_in_progress", started, reason)
 	}
-	if started, _, reason := p.Swap(""); started || reason != "no_standby" {
+	if started, _, reason := p.Swap("", ""); started || reason != "no_standby" {
 		t.Fatalf("Swap with empty target while every exit drains = started %v reason %q; want no_standby", started, reason)
+	}
+
+	// Make-before-break: replacements get enrolled while the old exits still
+	// drain, so the pool carries an extra active exit until they retire.
+	release()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && activeExits(p) != 4 {
+		time.Sleep(time.Millisecond)
+	}
+	if activeExits(p) != 4 {
+		t.Fatalf("active = %d while the old exits still drain, want 4 (2 draining + 2 replacements): %v", activeExits(p), p.Status())
+	}
+	if healthyOf(p) != 2 {
+		t.Fatalf("healthy = %d with the replacements serving and the old exits draining, want 2", healthyOf(p))
 	}
 
 	setStreams(p, first, 0)
 	setStreams(p, second, 0)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && (exitAt(p, 0) == first || exitAt(p, 1) == second) {
+	for time.Now().Before(deadline) && activeExits(p) != 2 {
 		time.Sleep(time.Millisecond)
 	}
-	if exitAt(p, 0) == first || exitAt(p, 1) == second {
-		t.Fatalf("recycle did not re-enroll every exit: %v", p.Status())
+	if activeExits(p) != 2 {
+		t.Fatalf("active = %d after the drains finished, want 2: %v", activeExits(p), p.Status())
+	}
+	ids := exitIDs(p)
+	if hasExitID(ids, first.ID) || hasExitID(ids, second.ID) {
+		t.Fatalf("exits = %v, retired targets %q/%q still listed", ids, first.ID, second.ID)
 	}
 	for time.Now().Before(deadline) && p.Status()["recycling"] == true {
 		time.Sleep(time.Millisecond)
@@ -524,5 +570,135 @@ func TestDrainingOutranksCooldownInStatus(t *testing.T) {
 
 	if !strings.Contains(exits[0], "draining") {
 		t.Fatalf("exits[0] = %q, want draining (a swap in flight outranks cooldown)", exits[0])
+	}
+}
+
+func hasExitID(ids []string, id string) bool {
+	for _, got := range ids {
+		if got == id {
+			return true
+		}
+	}
+	return false
+}
+
+// TestSwapMakeBeforeBreakEnrollsBeforeDraining pins S3: the default mode
+// enrolls the replacement while the old exit still serves its live stream, so
+// no in-flight stream is cut and the pool only retires the old exit once it
+// drains. The untouched exits are never operated on.
+func TestSwapMakeBeforeBreakEnrollsBeforeDraining(t *testing.T) {
+	p := swapPool(t, 3)
+	first, untouched, standby := exitAt(p, 0), exitAt(p, 1), exitAt(p, 2)
+	setStreams(p, first, 1)
+
+	started, status, reason := p.Swap(first.ID, "")
+	if !started || reason != "" {
+		t.Fatalf("Swap = started %v reason %q; want true and no reason", started, reason)
+	}
+	if got := status["target"]; got != first.ID {
+		t.Fatalf("status[target] = %v, want %q", got, first.ID)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && activeExits(p) != 4 {
+		time.Sleep(time.Millisecond)
+	}
+	if got := activeExits(p); got != 4 {
+		t.Fatalf("active = %d while the target still drains, want 4 (3 slots + replacement): %v", got, p.Status())
+	}
+	if got := healthyOf(p); got != 3 {
+		t.Fatalf("healthy = %d with the replacement serving and the target draining, want 3", got)
+	}
+	if ids := exitIDs(p); !hasExitID(ids, first.ID) {
+		t.Fatalf("exits = %v, want the draining target %q still listed", ids, first.ID)
+	}
+
+	setStreams(p, first, 0)
+	for time.Now().Before(deadline) && activeExits(p) != 3 {
+		time.Sleep(time.Millisecond)
+	}
+	if got := activeExits(p); got != 3 {
+		t.Fatalf("active = %d after the drain finished, want 3: %v", got, p.Status())
+	}
+	ids := exitIDs(p)
+	if hasExitID(ids, first.ID) {
+		t.Fatalf("exits = %v, retired target %q is still listed", ids, first.ID)
+	}
+	if !hasExitID(ids, untouched.ID) || !hasExitID(ids, standby.ID) {
+		t.Fatalf("exits = %v, want untouched exits %q and %q still serving", ids, untouched.ID, standby.ID)
+	}
+	if got := healthyOf(p); got != 3 {
+		t.Fatalf("healthy = %d after the swap, want 3", got)
+	}
+}
+
+// TestSwapMakeBeforeBreakAbortsOnEnrollmentFailure pins S4: a failed
+// replacement enrollment aborts the swap and the old exit returns to service
+// untouched, so the pool keeps its full capacity instead of losing the target.
+func TestSwapMakeBeforeBreakAbortsOnEnrollmentFailure(t *testing.T) {
+	var n atomic.Int64
+	var failEnroll atomic.Bool
+	factory := func(ctx context.Context) (*Exit, error) {
+		if failEnroll.Load() {
+			return nil, errors.New("enroll boom")
+		}
+		return fakeExit(fmt.Sprintf("warp-abort-%d", n.Add(1))), nil
+	}
+	p := newPoolWith(PoolConfig{PoolSize: 2}, poolOptions{
+		factory:          factory,
+		fillRetryInitial: time.Millisecond,
+		fillRetryMax:     2 * time.Millisecond,
+		replaceAttempts:  3,
+		replaceInitial:   time.Millisecond,
+		replaceMax:       2 * time.Millisecond,
+	})
+	t.Cleanup(p.Close)
+	waitActive(t, p, 2)
+	first := exitAt(p, 0)
+	failEnroll.Store(true)
+
+	started, _, reason := p.Swap(first.ID, "")
+	if !started || reason != "" {
+		t.Fatalf("Swap = started %v reason %q; want started", started, reason)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && healthyOf(p) != 2 {
+		time.Sleep(time.Millisecond)
+	}
+	if got := healthyOf(p); got != 2 {
+		t.Fatalf("healthy = %d after the aborted swap, want 2: %v", got, p.Status())
+	}
+	if got := activeExits(p); got != 2 {
+		t.Fatalf("active = %d after the aborted swap, want 2", got)
+	}
+	if exitAt(p, 0) != first {
+		t.Fatal("the aborted swap replaced the target anyway")
+	}
+	p.mu.Lock()
+	draining, usable := first.draining, p.usableLocked(first)
+	p.mu.Unlock()
+	if draining || !usable {
+		t.Fatalf("target draining=%v usable=%v after the abort, want false/true", draining, usable)
+	}
+}
+
+// TestSwapRejectsUnknownMode pins that an unrecognized mode is rejected
+// without touching the pool.
+func TestSwapRejectsUnknownMode(t *testing.T) {
+	p := swapPool(t, 2)
+	target := exitAt(p, 0)
+	started, _, reason := p.Swap(target.ID, "no-such-mode")
+	if started || reason != "invalid_mode" {
+		t.Fatalf("Swap with unknown mode = started %v reason %q; want false/\"invalid_mode\"", started, reason)
+	}
+	if activeExits(p) != 2 || healthyOf(p) != 2 {
+		t.Fatalf("an invalid mode changed the pool: %v", p.Status())
+	}
+	p.mu.Lock()
+	draining := target.draining
+	p.mu.Unlock()
+	if draining {
+		t.Fatal("an invalid mode marked the target draining")
 	}
 }

@@ -317,8 +317,21 @@ func healthHandler(pool WGPoolStatuser, stackLabel string) http.HandlerFunc {
 		//
 		// AUSENTE cuando no hay soporte, jamás `false` explícito: la ausencia es
 		// lo que impide que un binario viejo mienta sobre sus capacidades.
+		//
+		// `exits` queda en el booleano exacto `true`: el relay actual lee
+		// true/ausencia, y reemplazarlo por un objeto apagaría su routing
+		// preferido. Los verbos nuevos van en la clave hermana exit_control.
+		caps := map[string]any{}
 		if _, ok := pool.(exitFacts); ok {
-			status["capabilities"] = map[string]bool{"exits": true}
+			caps["exits"] = true
+		}
+		if _, ok := pool.(swappable); ok {
+			caps["exit_control"] = map[string]any{
+				"swap_modes": []string{warp.SwapModeMakeBeforeBreak, warp.SwapModeDrainThenEnroll},
+			}
+		}
+		if len(caps) > 0 {
+			status["capabilities"] = caps
 		}
 		json.NewEncoder(w).Encode(status)
 	}
@@ -361,7 +374,7 @@ func recycleHandler(pool WGPoolStatuser) http.HandlerFunc {
 // swappable es la capacidad opcional de rotar UNA sola salida. Solo *warp.Pool
 // la tiene: el pool WireGuard no la implementa y /swap responde 501 ahí.
 type swappable interface {
-	Swap(targetID string) (started bool, status map[string]any, reason string)
+	Swap(targetID, mode string) (started bool, status map[string]any, reason string)
 }
 
 // swapHandler rotates exactly one egress exit. The relay uses it after an
@@ -387,16 +400,21 @@ func swapHandler(pool appPool) http.HandlerFunc {
 		}
 		var req struct {
 			Exit string `json:"exit"`
+			Mode string `json:"mode"`
 		}
 		if r.Body != nil {
-			// Empty body is valid: pick the busiest exit.
+			// Empty body is valid: pick the busiest exit and the default mode.
 			_ = json.NewDecoder(r.Body).Decode(&req)
 		}
-		started, status, reason := sw.Swap(req.Exit)
+		started, status, reason := sw.Swap(req.Exit, req.Mode)
 		w.Header().Set("Content-Type", "application/json")
 		switch reason {
 		case "unknown_exit":
 			w.WriteHeader(http.StatusNotFound)
+			status["ok"] = false
+			status["error"] = reason
+		case "invalid_mode":
+			w.WriteHeader(http.StatusBadRequest)
 			status["ok"] = false
 			status["error"] = reason
 		case "no_standby", "swap_in_progress":
