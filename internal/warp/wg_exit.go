@@ -30,9 +30,9 @@ const healthInterval = 30 * time.Second
 // exitWG es un exit de WireGuard: un túnel userspace por exit, con su propio
 // registro anónimo de dispositivo y health probe.
 type exitWG struct {
-	mu   sync.Mutex
-	cfg  WireGuardConfig
-	tun  *Tunnel
+	mu  sync.Mutex
+	cfg WireGuardConfig
+	tun *Tunnel
 
 	// IPv4/IPv6 de egress asignadas por Cloudflare (para cooldown por bloque).
 	IPv4 string
@@ -48,6 +48,9 @@ type exitWG struct {
 	cooldownUntil time.Time
 	// closed marca que el exit fue cerrado intencionalmente.
 	closed bool
+	// streams cuenta los streams activos entregados por Acquire y devueltos
+	// con Release (bajo mu).
+	streams int
 }
 
 // newExitWG registra un dispositivo anónimo y levanta el túnel WireGuard userspace.
@@ -222,6 +225,29 @@ func (e *exitWG) IsClosed() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.closed
+}
+
+// acquireStream registra un stream activo sobre el exit.
+func (e *exitWG) acquireStream() {
+	e.mu.Lock()
+	e.streams++
+	e.mu.Unlock()
+}
+
+// releaseStream descuenta un stream activo.
+func (e *exitWG) releaseStream() {
+	e.mu.Lock()
+	if e.streams > 0 {
+		e.streams--
+	}
+	e.mu.Unlock()
+}
+
+// Streams devuelve la cantidad de streams activos del exit.
+func (e *exitWG) Streams() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.streams
 }
 
 // reRegister rota el exit: re-registra el dispositivo y reconstruye el túnel.

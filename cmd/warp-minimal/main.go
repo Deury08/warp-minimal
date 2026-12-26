@@ -172,17 +172,17 @@ func main() {
 	stackLabel, useMasque := stackFamily(cfg.Stack)
 	var pool appPool
 	var egressPool warp.EgressPool
+	membershipPath := cfg.MembershipFile
+	if membershipPath == "" {
+		membershipPath = filepath.Join(filepath.Dir(*configPath), "membership.json")
+	}
+	store := warp.NewFileMembershipStore(membershipPath, cfg.Stack)
+	desired := cfg.PoolSize
+	if loaded, ok := store.Load(); ok {
+		desired = loaded
+		log.Printf("config: membership %s loaded: desired=%d (overrides pool_size=%d)", membershipPath, loaded, cfg.PoolSize)
+	}
 	if useMasque {
-		membershipPath := cfg.MembershipFile
-		if membershipPath == "" {
-			membershipPath = filepath.Join(filepath.Dir(*configPath), "membership.json")
-		}
-		store := warp.NewFileMembershipStore(membershipPath, cfg.Stack)
-		desired := cfg.PoolSize
-		if loaded, ok := store.Load(); ok {
-			desired = loaded
-			log.Printf("config: membership %s loaded: desired=%d (overrides pool_size=%d)", membershipPath, loaded, cfg.PoolSize)
-		}
 		p, err := warp.NewPool(warp.PoolConfig{
 			PoolSize:   cfg.PoolSize,
 			Desired:    desired,
@@ -197,9 +197,12 @@ func main() {
 	} else {
 		reg := warp.NewWGRegistrar(resolver)
 		p, err := warp.NewWGPool(warp.PoolConfig{
-			PoolSize: cfg.PoolSize,
-			Stack:    cfg.Stack,
-			Resolver: resolver,
+			PoolSize:   cfg.PoolSize,
+			Desired:    desired,
+			Membership: store,
+			Standby:    cfg.Standby,
+			Stack:      cfg.Stack,
+			Resolver:   resolver,
 		}, reg)
 		if err != nil {
 			log.Fatalf("create warp pool: %v", err)
@@ -572,13 +575,20 @@ func factObserveFIFO(r *http.Request) bool {
 	return strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("observe")), "fifo")
 }
 func exitsHandler(pool appPool) http.HandlerFunc {
-	facts, ok := pool.(exitFacts)
-	if !ok {
+	facts, factsOK := pool.(exitFacts)
+	_, manageOK := pool.(manageable)
+	if !factsOK && !manageOK {
 		return func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
+			if !factsOK {
+				// Un pool sin hechos observables (WireGuard) no publica /exits GET,
+				// pero sí acepta altas por POST.
+				http.NotFound(w, r)
+				return
+			}
 			fifo := factObserveFIFO(r)
 			timeout := factObserverTimeout
 			if fifo {
@@ -649,8 +659,9 @@ func writeMemberResult(w http.ResponseWriter, okCode int, reason string, body ma
 // exitHandler publica los hechos de UNA exit (GET) y la da de baja (DELETE).
 // 404 si ese id no existe; ?drain=false corta solo los streams de esa salida.
 func exitHandler(pool appPool) http.HandlerFunc {
-	facts, ok := pool.(exitFacts)
-	if !ok {
+	facts, factsOK := pool.(exitFacts)
+	_, manageOK := pool.(manageable)
+	if !factsOK && !manageOK {
 		return func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -680,6 +691,10 @@ func exitHandler(pool appPool) http.HandlerFunc {
 				"removed": id,
 				"desired": desired,
 			})
+			return
+		}
+		if !factsOK {
+			http.NotFound(w, r)
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), factObserverTimeout)
