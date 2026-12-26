@@ -65,6 +65,9 @@ type PoolConfig struct {
 	// Membership persists add/remove changes. nil keeps membership in memory
 	// only (tests, and stacks without persistence).
 	Membership MembershipStore
+	// Standby is how many enrolled, healthy reserves to keep out of traffic
+	// (hot reserves). 0 disables them.
+	Standby int
 	// Resolver, when set, is used for every outbound hostname lookup: the
 	// control plane (registration, enrollment) and CONNECT targets. nil keeps
 	// the platform resolver, which is today's behaviour for every config that

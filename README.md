@@ -125,7 +125,15 @@ The userspace WireGuard stack (UDP 2408, 25s keepalive) remains available as
    of `pool_size`, and never blocks startup. Delete the file to fall back to the
    config. `/health` adds the additive keys `desired`, `starting` and the state
    `removing` (precedence `removing > draining > cooldown > starting > in_use >
-   healthy`); `capabilities.exit_control` gains `add: true` and `remove: true`.
+   healthy`); `capabilities.exit_control` gains `add: true`, `remove: true` and
+   `standby: true`. Reserves are published as `standby[]` in `/health`.
+10. **Hot standby** — with `standby: N` (default `0`, opt-in) the pool keeps `N`
+   enrolled, healthy reserves out of `exits[]`, never handed new traffic and not
+   counted in `desired`. A reserve is promoted into an open seat (a make-before-break
+   swap or an add) under the lock with no enrollment on the critical path, so
+   usable capacity never drops below `desired`; the reconciler then replenishes
+   the reserve in the background. A dead reserve is dropped from the set and
+   replaced by a fresh one without touching the membership.
 
 ## Quick Start
 
@@ -184,6 +192,7 @@ The binary ships with working defaults. **No config file is required**: with no
 | `log_path` | *(next to the binary)* | Where log lines are mirrored (`warp-minimal.log` beside the executable by default). Use an absolute path when the install directory is not writable |
 | `dns` | *(platform resolver)* | Literal `host:port` of the DNS server every outbound lookup must use: registration, MASQUE enrollment, and every `CONNECT` target. It exists because a `CGO_ENABLED=0` build (every published release) resolves through `/etc/resolv.conf`, which some hosts do not have. Empty keeps the system resolver, i.e. today's behaviour; the `-dns` flag overrides this key |
 | `membership_file` | *(next to the config)* | Path of the membership state file (`membership.json` in the config's directory by default). A valid file's `desired` overrides `pool_size` at startup; delete it to go back to the config |
+| `standby` | `0` | Enrolled hot reserves kept out of traffic (`standby[]` in `/health`, not in `exits[]` or `desired`). Promoted into an open seat with no enrollment on the critical path; `0` disables them |
 
 > **Host without `/etc/resolv.conf`?** (Android/Termux, minimal containers) A
 > `CGO_ENABLED=0` build resolves through `/etc/resolv.conf` and fails at
@@ -294,8 +303,8 @@ no optional fields. The states are `starting`, `healthy`, `in_use`, `draining`,
 `removing`, `cooldown`, with precedence `removing > draining > cooldown >
 starting > in_use > healthy`; `draining` outranks `cooldown`, so an exit being
 swapped stays visible even if its tunnel dies mid-swap. `/health` also carries
-the additive keys `desired` (wanted membership) and `starting` (enrollments in
-flight).
+the additive keys `desired` (wanted membership), `starting` (enrollments in
+flight) and `standby` (the hot reserves, same entry shape).
 
 > Exit ids are full-length: two enrollments made seconds apart share their
 > leading hex digits, so a truncated prefix cannot tell a rotation from no
@@ -319,13 +328,14 @@ diff only for an exit whose state and tunnel are still valid.
   "exit_control": {
     "add": true,
     "remove": true,
-    "swap_modes": ["make-before-break", "drain-then-enroll"]
+    "swap_modes": ["make-before-break", "drain-then-enroll"],
+    "standby": true
   }
 }
 ```
 
 The `exit_control` object is the sibling key for the new verbs (`add`,
-`remove`, `swap_modes`; `standby` lands with hot standby). `capabilities.exits`
+`remove`, `swap_modes`, `standby`). `capabilities.exits`
 stays the exact boolean `true` — current relays read `true` or absence, and an
 object there would turn their preferred routing off. `exit_control` absent means
 legacy: consumers must not call add/remove against such a build.
@@ -644,6 +654,7 @@ protocol notes of [`Diniboy1123/usque`](https://github.com/Diniboy1123/usque)
 - `-version` reports `v0.4.0 (<short commit>)`
 
 ### Unreleased
+- **Hot standby reserves (`standby: N` in config, default `0`)**: the pool keeps `N` enrolled, healthy reserves out of `exits[]`, eligible for no traffic and outside `desired`; a swap or an add promotes a reserve under the lock with no enrollment on the critical path, so capacity never drops below `desired`, and the reconciler replenishes the reserve in the background. A dead reserve is dropped and replaced without touching the membership. `/health` publishes `standby[]` and `capabilities.exit_control.standby`
 - **Hot membership (`POST /exits`, `DELETE /exit/<id>`)**: the pool keeps a desired membership that survives restarts (`membership.json`, atomic write before memory changes, strict validation, invalid/absent falls back to `pool_size` with one log line). Adds and removes are async like `/swap`, drain only the affected exit (or cut it with `?drain=false`) and never touch the others; refusals are `404 unknown_exit`, `409 no_standby`, `409 op_in_progress`, `500 state_write_failed`. `/health` adds `desired`, `starting`, the `removing` state, and `capabilities.exit_control.add/remove`
 - **`POST /swap` defaults to make-before-break**: the replacement is enrolled before the old exit is retired, and the old exit is closed only after its live streams drain (120s cap). If the enrollment fails the swap aborts and the old exit keeps serving, so the pool never loses capacity to a failed swap. `"mode":"drain-then-enroll"` keeps the previous drain-first sequence, an unknown mode answers `400 {"ok":false,"error":"invalid_mode"}`, and `/recycle` fans out the same make-before-break swap across every exit
 - **`/health` declares `capabilities.exit_control.swap_modes`**: `capabilities.exits` stays the exact boolean `true` (an object there would turn preferred routing off in current relays), and the new verbs are announced in the sibling `exit_control` key; absent means legacy

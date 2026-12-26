@@ -3,5 +3,6 @@
   "pool_size": 2,
   "stack": "ipv6",
   "health_path": "/health",
-  "dns": ""
+  "dns": "",
+  "standby": 0
 }

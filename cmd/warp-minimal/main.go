@@ -35,6 +35,9 @@ type Config struct {
 	// MembershipFile overrides the membership state file path. Empty keeps the
 	// default: membership.json next to the loaded config.
 	MembershipFile string `json:"membership_file,omitempty"`
+	// Standby is how many enrolled hot reserves to keep out of traffic.
+	// 0 (the default) disables reserves.
+	Standby int `json:"standby"`
 }
 
 // buildVersion identifies the binary. It must move whenever new code could be
@@ -184,6 +187,7 @@ func main() {
 			PoolSize:   cfg.PoolSize,
 			Desired:    desired,
 			Membership: store,
+			Standby:    cfg.Standby,
 			Resolver:   resolver,
 		})
 		if err != nil {
@@ -275,6 +279,9 @@ func normalize(cfg *Config) {
 	if cfg.HealthPath == "" {
 		cfg.HealthPath = defaultHealthPath
 	}
+	if cfg.Standby < 0 {
+		cfg.Standby = 0
+	}
 }
 
 // stackFamily maps the configured stack value to the pool that serves it. The
@@ -351,6 +358,9 @@ func healthHandler(pool WGPoolStatuser, stackLabel string) http.HandlerFunc {
 		if _, ok := pool.(manageable); ok {
 			ctrl["add"] = true
 			ctrl["remove"] = true
+		}
+		if sc, ok := pool.(interface{ SupportsStandby() bool }); ok && sc.SupportsStandby() {
+			ctrl["standby"] = true
 		}
 		if len(ctrl) > 0 {
 			caps["exit_control"] = ctrl

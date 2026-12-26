@@ -29,6 +29,8 @@ func (f fakeFactsPool) AddExits(int) (int, int, string) { return 0, 0, "" }
 
 func (f fakeFactsPool) RemoveExit(string, bool) (int, string) { return 0, "" }
 
+func (f fakeFactsPool) SupportsStandby() bool { return true }
+
 func (f fakeFactsPool) ExitFact(_ context.Context, id string) (warp.ExitFact, bool) {
 	for _, fact := range f.facts {
 		if fact.ID == id {
