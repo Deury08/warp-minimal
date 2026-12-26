@@ -399,7 +399,7 @@ func swapHandler(pool appPool) http.HandlerFunc {
 			w.WriteHeader(http.StatusNotFound)
 			status["ok"] = false
 			status["error"] = reason
-		case "no_standby":
+		case "no_standby", "swap_in_progress":
 			w.WriteHeader(http.StatusConflict)
 			status["ok"] = false
 			status["error"] = reason

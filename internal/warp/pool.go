@@ -35,6 +35,21 @@ const (
 // fake so pool behavior (fill, retry, failover) is pinned without WARP.
 type exitFactory func(context.Context) (*Exit, error)
 
+type exitOpKind string
+
+const (
+	opSwap    exitOpKind = "swap"
+	opRecycle exitOpKind = "recycle"
+)
+
+// exitOp is one in-flight operation over a single exit. Ops live per exit, so
+// two different exits can be swapped at the same time while the same exit never
+// carries two operations.
+type exitOp struct {
+	kind   exitOpKind
+	target *Exit
+}
+
 // poolOptions carries test seams. The zero value is production behavior.
 type poolOptions struct {
 	factory          exitFactory
@@ -52,9 +67,7 @@ type Pool struct {
 	exits       []*Exit
 	healthy     int
 	coolingDown int
-	recycling   bool // a recycle is creating fresh exits; never double-run
-	swapping    bool   // a per-exit swap is draining/re-enrolling; never double-run
-	swapTarget  string // id of the exit the in-flight swap is draining; "" when none
+	ops         map[*Exit]*exitOp // in-flight operation per exit; distinct exits run in parallel
 	retrying    map[*Exit]bool
 	stopped     chan struct{}
 	closeOnce   sync.Once
@@ -96,6 +109,7 @@ func newPoolWith(cfg PoolConfig, opt poolOptions) *Pool {
 	p := &Pool{
 		config:           cfg,
 		exits:            make([]*Exit, 0, cfg.PoolSize),
+		ops:              make(map[*Exit]*exitOp),
 		retrying:         make(map[*Exit]bool),
 		stopped:          make(chan struct{}),
 		factory:          opt.factory,
@@ -399,7 +413,6 @@ func (p *Pool) recountLocked() {
 	p.coolingDown = cooling
 }
 
-
 // usableLocked reports whether an exit may serve a new request. p.mu held.
 func (p *Pool) usableLocked(e *Exit) bool {
 	return e != nil && !e.draining && e.Cooldown.IsZero() && e.Tunnel() != nil
@@ -423,29 +436,28 @@ func (p *Pool) hasStandbyLocked(target *Exit) bool {
 // flight, and it burns one enrollment per exit instead of one total.
 //
 // Empty targetID picks the exit carrying the most streams, because that is the
-// egress most likely to be the one being rate-limited. Async and idempotent: a
-// request that arrives while a swap is in flight reports that state and starts
-// nothing. Returns a reason of "unknown_exit" or "no_standby" when nothing ran.
+// egress most likely to be the one being rate-limited. Async: an accepted swap
+// is recorded as a per-exit op, so a second swap on the SAME exit is refused with
+// "swap_in_progress" while a swap on a different exit runs in parallel. Returns
+// a reason of "unknown_exit", "no_standby" or "swap_in_progress" when nothing
+// ran.
 func (p *Pool) Swap(targetID string) (started bool, status map[string]any, reason string) {
 	p.mu.Lock()
-	if p.recycling || p.swapping {
-		s := p.statusLocked()
-		// Report the target of the swap already in flight, so a caller that gets
-		// the idempotent 202 never has to guess which exit was taken.
-		s["target"] = p.swapTarget
-		p.mu.Unlock()
-		return false, s, ""
-	}
-
 	var target *Exit
 	if targetID == "" {
 		for _, e := range p.exits {
-			if !p.usableLocked(e) {
+			if !p.usableLocked(e) || p.ops[e] != nil {
 				continue
 			}
 			if target == nil || e.streams > target.streams {
 				target = e
 			}
+		}
+		if target == nil {
+			// Every exit is already draining or busy: never invent a target.
+			s := p.statusLocked()
+			p.mu.Unlock()
+			return false, s, "no_standby"
 		}
 	} else {
 		for _, e := range p.exits {
@@ -459,6 +471,12 @@ func (p *Pool) Swap(targetID string) (started bool, status map[string]any, reaso
 			p.mu.Unlock()
 			return false, s, "unknown_exit"
 		}
+		if p.ops[target] != nil {
+			s := p.statusLocked()
+			s["target"] = target.ID
+			p.mu.Unlock()
+			return false, s, "swap_in_progress"
+		}
 	}
 
 	if !p.usableLocked(target) || !p.hasStandbyLocked(target) {
@@ -469,24 +487,37 @@ func (p *Pool) Swap(targetID string) (started bool, status map[string]any, reaso
 	}
 
 	target.draining = true
-	p.swapping = true
-	p.swapTarget = target.ID
+	p.ops[target] = &exitOp{kind: opSwap, target: target}
 	p.recountLocked()
 	s := p.statusLocked()
 	s["target"] = target.ID
 	p.mu.Unlock()
 
 	log.Printf("WARP swap requested for %s: draining before re-enrolling that exit only", target.ID)
-	go p.completeSwap(target)
+	go p.completeOp(target)
 	return true, s, ""
 }
 
-func (p *Pool) completeSwap(target *Exit) {
+// completeOp finishes one per-exit operation: drain the target (bounded by
+// drainTimeout), re-enroll only that exit, then drop the op so the exit can be
+// operated again. The op lives per exit, so other exits keep running their own.
+func (p *Pool) completeOp(target *Exit) {
+	p.mu.Lock()
+	kind := opSwap
+	if op := p.ops[target]; op != nil {
+		kind = op.kind
+	}
+	p.mu.Unlock()
+
 	defer func() {
 		p.mu.Lock()
-		p.swapping = false
-		p.swapTarget = ""
+		delete(p.ops, target)
+		p.recountLocked()
+		recycleDone := kind == opRecycle && !p.recyclingLocked()
 		p.mu.Unlock()
+		if recycleDone {
+			log.Print("WARP pool recycle complete: fresh egress addresses enrolled")
+		}
 	}()
 
 	if !p.waitDrained(target) {
@@ -555,50 +586,52 @@ func (p *Pool) createExit(ctx context.Context) (*Exit, error) {
 }
 
 // Recycle re-enrolls every exit so all tunnels get fresh WARP egress IPs.
-// Idempotent: a second call while a recycle is in flight just reports the
-// in-flight state and never duplicates the (rate-limited) enrollment work.
-// Returns recycling=true if a new cycle started, plus the current Status
-// snapshot either way; Status carries "recycling" for the caller.
+// It is a concurrent fan-out of per-exit ops: every eligible exit gets its own
+// op and drains on its own clock, so two different exits can be operated at the
+// same time. Idempotent: a second call while a recycle is in flight just reports
+// the in-flight state and never duplicates the (rate-limited) enrollment work.
+// Returns started=true if a new cycle started, plus the current Status snapshot
+// either way; Status carries "recycling" for the caller.
 func (p *Pool) RecycleAll() (started bool, status map[string]any) {
 	p.mu.Lock()
-	if p.recycling || p.swapping {
+	if p.recyclingLocked() {
 		s := p.statusLocked()
 		p.mu.Unlock()
 		return false, s
 	}
-	p.recycling = true
 	targets := make([]*Exit, 0, len(p.exits))
 	for _, e := range p.exits {
-		if e != nil && !e.Cooldown.IsZero() {
-			// Already cooling down: its replacement is running.
+		if e == nil || !e.Cooldown.IsZero() || p.ops[e] != nil {
+			// Already cooling down (its replacement is running) or already
+			// carrying an op: never duplicate work.
 			continue
 		}
 		targets = append(targets, e)
 	}
+	for _, e := range targets {
+		e.draining = true
+		p.ops[e] = &exitOp{kind: opRecycle, target: e}
+	}
+	p.recountLocked()
 	snapshot := p.statusLocked()
 	p.mu.Unlock()
 	if len(targets) == 0 {
-		p.mu.Lock()
-		p.recycling = false
-		p.mu.Unlock()
 		return false, snapshot
 	}
-	var wg sync.WaitGroup
-	wg.Add(len(targets))
 	for _, t := range targets {
-		go func(ex *Exit) {
-			defer wg.Done()
-			p.replaceExit(ex)
-		}(t)
+		go p.completeOp(t)
 	}
-	go func() {
-		wg.Wait()
-		p.mu.Lock()
-		p.recycling = false
-		p.mu.Unlock()
-		log.Print("WARP pool recycle complete: fresh egress addresses enrolled")
-	}()
 	return true, snapshot
+}
+
+// recyclingLocked reports whether a recycle is in flight. p.mu held.
+func (p *Pool) recyclingLocked() bool {
+	for _, op := range p.ops {
+		if op.kind == opRecycle {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *Pool) Status() map[string]any {
@@ -642,7 +675,7 @@ func (p *Pool) statusLocked() map[string]any {
 
 	return map[string]any{
 		"pool_size":    p.config.PoolSize,
-		"recycling":    p.recycling,
+		"recycling":    p.recyclingLocked(),
 		"active":       len(p.exits),
 		"healthy":      p.healthy,
 		"cooling_down": p.coolingDown,

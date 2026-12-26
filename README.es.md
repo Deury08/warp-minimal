@@ -53,7 +53,7 @@ El stack WireGuard en userspace (UDP 2408, keepalive 25s) permanece disponible c
 4. **CONNECT-IP** — variante no-RFC de Cloudflare: protocolo de solicitud `cf-connect-ip`, autoridad `cloudflareaccess.com` (plantilla URI), y críticamente — un encabezado `User-Agent` **explícitamente vacío** en el CONNECT extendido (coincidiendo con el cliente oficial).
 5. **IP crudo sobre datagramas** — prefijo de ID de contexto `0` (manejado por el fork `connect-ip-go` de `Diniboy1123/connect-ip-go`).
 6. **gVisor netstack** — el mismo stack TCP/IP en userspace de antes puentea paquetes en ambas direcciones. La inyección inbound **requiere** `PacketBufferOptions{ReserveHeaderBytes}` **y** cargas útiles construidas con `buffer.NewViewWithData()` — un `NewView` + `copy` simple descarta silenciosamente el chunk y el stack marca cada paquete como `malformed` (cubierto por la prueba de regresión `inject_test.go`).
-7. **Rotación del pool** — fallos de salida (sesión QUIC muerta, errores de dial) disparan el hook `Tunnel.SetOnDead` → `Pool.Fail` → auto-reemplazo con registro nuevo (`Close()` intencional nunca lo dispara). Un registro fallido reintenta en lugar de abandonar el pool; `POST /recycle` obliga un reciclado idempotente de todo el pool.
+7. **Rotación del pool** — fallos de salida (sesión QUIC muerta, errores de dial) disparan el hook `Tunnel.SetOnDead` → `Pool.Fail` → auto-reemplazo con registro nuevo (`Close()` intencional nunca lo dispara). Un registro fallido reintenta en lugar de abandonar el pool; `POST /swap` opera una sola salida (draining, drena sus streams hasta 120 s y la re-inscribe sin tocar las demás; un segundo swap sobre la misma salida responde `409 swap_in_progress` y swaps sobre salidas distintas corren en paralelo), y `POST /recycle` es un fan-out concurrente de swaps por salida sobre todo el pool.
 
 ---
 
@@ -402,9 +402,12 @@ siempre describe el mismo intento que `ip`.
 ### `POST /recycle`
 
 Re-inscribe todo el pool para que cada salida obtenga una dirección de egress WARP
-nueva. Asíncrono e idempotente: siempre responde **`202 Accepted`**, tanto para la
-llamada que arranca el ciclo como para cualquier llamada que llegue con uno en
-curso.
+nueva. Es un fan-out concurrente de swaps por salida: cada salida elegible recibe
+su propia op, se marca `draining`, drena sus streams vivos (tope 120 s) y se
+re-inscribe por su cuenta; una salida que ya tiene una op en curso se saltea en
+lugar de duplicarse. Asíncrono e idempotente: siempre responde **`202 Accepted`**,
+tanto para la llamada que arranca el ciclo como para cualquier llamada que llegue
+con uno en curso.
 
 ```json
 {
@@ -451,6 +454,9 @@ curso.
 ---
 
 ## Registro de cambios
+
+### Sin publicar
+- **Operaciones por salida en paralelo**: `/swap` y `/recycle` se registran como una op por salida, así que dos swaps sobre salidas distintas corren a la vez; un segundo swap sobre la misma salida responde `409 {"ok":false,"error":"swap_in_progress"}`. `/recycle` pasa a ser un fan-out concurrente de swaps por salida: cada salida drena sus streams vivos (tope 120 s) antes de re-inscribirse, en lugar de cortarlos de inmediato, y una salida con una op en curso se saltea sin duplicarse. El formato de `exits[]`, las claves de `/health` y el contrato de `/recycle` (`202`, `recycling`, `started`, `ok == started`) no cambian
 
 ### v0.4.0 (2026-11-14)
 - **`GET /exits` y `GET /exit/<id>`: la superficie HTTP ahora publica hechos por salida en JSON**, no sólo los strings `"<id> (<estado>, served=N, streams=N)"` embebidos en `/health`. Cada hecho trae `state`, `served`, `streams`, `created_at`, `cooldown_until`, `in_use_since`, el `ip`/`family`/`observed_at` de egress observado y el último `trace`. Las marcas de tiempo son epoch en SEGUNDOS donde `0` significa "no aplica"; `ip`, `family` y `observed_at` se omiten cuando no se conocen; `/exit/<id>` responde `404` para un id desconocido y `405` para un método distinto de `GET`; un stack sin la capacidad responde `404`, nunca `500`

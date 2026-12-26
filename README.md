@@ -92,10 +92,15 @@ The userspace WireGuard stack (UDP 2408, 25s keepalive) remains available as
 8. **Per-exit swap** — `POST /swap` (body optional: `{"exit":"warp-<full id>"}`)
    marks one exit as `draining`: it stops being handed to new requests, its live
    streams finish (best effort, 120s cap), and only that exit is re-enrolled. The
-   others keep serving, so unlike `/recycle` no in-flight stream is cut and only
-   one enrollment is burned. Answers `202` (a swap is in flight), `409
-   {"ok":false,"error":"no_standby"}` when degrading the target would leave no
-   usable exit, `404 {"ok":false,"error":"unknown_exit"}`, `405` for non-POST.
+   others keep serving, so no in-flight stream is cut and only one enrollment is
+   burned. Operations are per exit: two swaps on different exits run in
+   parallel, and a second swap on the same exit answers `409
+   {"ok":false,"error":"swap_in_progress"}`. Answers `202` (a swap is in
+   flight), `409 {"ok":false,"error":"no_standby"}` when degrading the target
+   would leave no usable exit, `404 {"ok":false,"error":"unknown_exit"}`, `405`
+   for non-POST. `POST /recycle` fans out the same per-exit swap over every exit,
+   so each one drains its own live streams (120s cap) instead of cutting them
+   immediately.
 
 ---
 
@@ -445,9 +450,12 @@ cache without a handshake. A facts poll is therefore cheap, but not free, and
 
 ### `POST /recycle`
 
-Re-enrols the whole pool so every exit gets a fresh WARP egress address. Async
-and idempotent: it always answers **`202 Accepted`**, both for the call that
-starts the cycle and for any call that arrives while one is running.
+Re-enrols the whole pool so every exit gets a fresh WARP egress address. It is a
+concurrent fan-out of per-exit swap operations: every eligible exit gets its own
+op, is marked `draining`, drains its live streams (120s cap) and is re-enrolled
+on its own; an exit already carrying an op is skipped instead of duplicated.
+Async and idempotent: it always answers **`202 Accepted`**, both for the call
+that starts the cycle and for any call that arrives while one is running.
 
 ```json
 {
@@ -593,7 +601,8 @@ protocol notes of [`Diniboy1123/usque`](https://github.com/Diniboy1123/usque)
 - `-version` reports `v0.4.0 (<short commit>)`
 
 ### Unreleased
-- **`POST /swap` rotates one exit instead of the whole pool**: the target exit is marked `draining` (no new requests), its live streams finish up to a 120s cap, and only that exit is re-enrolled. `/recycle` still replaces every exit and cuts streams in flight; a swap burns one enrollment instead of one per exit. `409 no_standby` when the swap would leave no usable exit, `404 unknown_exit` for an id the pool does not have
+- **`POST /swap` rotates one exit instead of the whole pool**: the target exit is marked `draining` (no new requests), its live streams finish up to a 120s cap, and only that exit is re-enrolled. `/recycle` fans out the same per-exit swap across every exit, so each drains its own streams instead of cutting them immediately; a swap burns one enrollment instead of one per exit. `409 no_standby` when the swap would leave no usable exit, `404 unknown_exit` for an id the pool does not have
+- **Per-exit operations run in parallel**: `/swap` and `/recycle` are recorded as one op per exit, so two swaps on different exits proceed concurrently; a second swap on the same exit answers `409 {"ok":false,"error":"swap_in_progress"}` and a recycle skips an exit already carrying an op instead of duplicating it
 - **`CONNECT` replies carry `X-Warp-Exit: <full exit id>`**: for HTTPS the proxy only tunnels ciphertext and can never read the upstream status, so the reply is the only place it can attribute a request to an exit. A caller that sees a rate limit can now rotate the exit that caused it
 - **`/health` reports a `draining` exit** and stops counting it as healthy, since it is not available for new work
 - **Pool bootstrap no longer gives up**: enrollment is owned by a single reconciler that retries forever with exponential backoff (10s → 60s cap, logging thinned after 5 attempts), driven by `pool_size`. Previously each slot retried 3 times and then stopped for the life of the process, which is how a `pool_size: 2` pool ended up serving on one exit until a restart

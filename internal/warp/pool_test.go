@@ -229,7 +229,6 @@ func TestStatusExitIDsAreDistinguishable(t *testing.T) {
 	}
 }
 
-
 // swapPool returns an already-filled pool of the given size whose factory mints
 // a fresh id per enrollment, so a replacement is distinguishable from what it
 // replaced.
@@ -348,9 +347,10 @@ func TestSwapDrainsThenReplacesOnlyTarget(t *testing.T) {
 	waitHealthy(t, p, 2)
 }
 
-// TestSwapIsIdempotentWhileDraining pins that a second caller during a swap gets
-// the in-flight state instead of starting a second drain of the same exit.
-func TestSwapIsIdempotentWhileDraining(t *testing.T) {
+// TestSwapSameExitIsRefusedWhileInFlight pins S6: a second swap on the same exit
+// is refused with swap_in_progress (the handler maps it to 409) instead of
+// starting a second drain of the same exit, and the status still names it.
+func TestSwapSameExitIsRefusedWhileInFlight(t *testing.T) {
 	p := swapPool(t, 2)
 	target := exitAt(p, 0)
 	setStreams(p, target, 1)
@@ -362,11 +362,14 @@ func TestSwapIsIdempotentWhileDraining(t *testing.T) {
 	if started {
 		t.Fatal("second swap started while the first one was still draining")
 	}
-	if reason != "" {
-		t.Fatalf("reason = %q, want empty (the pool is only busy)", reason)
+	if reason != "swap_in_progress" {
+		t.Fatalf("reason = %q, want \"swap_in_progress\"", reason)
 	}
 	if status == nil {
-		t.Fatal("a busy swap must still report the pool status")
+		t.Fatal("a refused swap must still report the pool status")
+	}
+	if got := status["target"]; got != target.ID {
+		t.Fatalf("status[target] = %v, want %q", got, target.ID)
 	}
 
 	setStreams(p, target, 0)
@@ -413,22 +416,96 @@ func TestSwapReportsAcceptedTarget(t *testing.T) {
 	waitHealthy(t, p, 2)
 }
 
-// TestSwapReportsInflightTarget pins that the idempotent 202 names the exit
-// already being swapped instead of an empty value.
-func TestSwapReportsInflightTarget(t *testing.T) {
+// TestSwapTwoExitsInParallel pins S6: ops are per exit, so two different exits
+// swap concurrently instead of waiting on one global slot.
+func TestSwapTwoExitsInParallel(t *testing.T) {
+	p := swapPool(t, 3)
+	first, second, untouched := exitAt(p, 0), exitAt(p, 1), exitAt(p, 2)
+	setStreams(p, first, 1)
+	setStreams(p, second, 1)
+
+	if started, _, reason := p.Swap(first.ID); !started || reason != "" {
+		t.Fatalf("swap first = started %v reason %q; want started", started, reason)
+	}
+	if started, _, reason := p.Swap(second.ID); !started || reason != "" {
+		t.Fatalf("swap second = started %v reason %q; want started while the first is still draining", started, reason)
+	}
+	// Both targets stay in place while they drain.
+	time.Sleep(20 * time.Millisecond)
+	if exitAt(p, 0) != first || exitAt(p, 1) != second {
+		t.Fatal("a draining target was replaced while it still had a live stream")
+	}
+
+	setStreams(p, first, 0)
+	setStreams(p, second, 0)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && (exitAt(p, 0) == first || exitAt(p, 1) == second) {
+		time.Sleep(time.Millisecond)
+	}
+	if exitAt(p, 0) == first || exitAt(p, 1) == second {
+		t.Fatalf("targets were not both re-enrolled: %v", p.Status())
+	}
+	if exitAt(p, 2) != untouched {
+		t.Fatal("the untouched exit was replaced")
+	}
+	waitHealthy(t, p, 3)
+}
+
+// TestRecycleFansOutPerExitAndStaysIdempotent pins S7: /recycle rotates every
+// exit as a per-exit op (each drains on its own), a second call while one is in
+// flight duplicates nothing, and a swap on an exit already being rotated is
+// refused with swap_in_progress.
+func TestRecycleFansOutPerExitAndStaysIdempotent(t *testing.T) {
 	p := swapPool(t, 2)
-	target := exitAt(p, 0)
-	setStreams(p, target, 1)
+	first, second := exitAt(p, 0), exitAt(p, 1)
+	setStreams(p, first, 1)
+	setStreams(p, second, 1)
 
-	if started, _, _ := p.Swap(target.ID); !started {
-		t.Fatal("first swap did not start")
+	started, status := p.RecycleAll()
+	if !started {
+		t.Fatal("RecycleAll did not start")
 	}
-	_, status, _ := p.Swap(target.ID)
-	if got := status["target"]; got != target.ID {
-		t.Fatalf("status[target] = %v during the in-flight swap, want %q", got, target.ID)
+	if status["recycling"] != true {
+		t.Fatalf("recycling = %v in the recycle answer, want true", status["recycling"])
+	}
+	exits := status["exits"].([]string)
+	if !strings.Contains(exits[0], "draining") || !strings.Contains(exits[1], "draining") {
+		t.Fatalf("exits = %v, want both draining while their streams live", exits)
 	}
 
-	setStreams(p, target, 0)
+	// A call that arrives while the recycle is in flight duplicates nothing.
+	again, againStatus := p.RecycleAll()
+	if again {
+		t.Fatal("a second RecycleAll started a duplicate cycle")
+	}
+	if againStatus["recycling"] != true {
+		t.Fatalf("recycling = %v during the in-flight recycle, want true", againStatus["recycling"])
+	}
+
+	// An exit already carrying a recycle op refuses a swap; the empty-target
+	// form never panics when every exit is busy.
+	if started, _, reason := p.Swap(first.ID); started || reason != "swap_in_progress" {
+		t.Fatalf("Swap on a recycling exit = started %v reason %q; want swap_in_progress", started, reason)
+	}
+	if started, _, reason := p.Swap(""); started || reason != "no_standby" {
+		t.Fatalf("Swap with empty target while every exit drains = started %v reason %q; want no_standby", started, reason)
+	}
+
+	setStreams(p, first, 0)
+	setStreams(p, second, 0)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && (exitAt(p, 0) == first || exitAt(p, 1) == second) {
+		time.Sleep(time.Millisecond)
+	}
+	if exitAt(p, 0) == first || exitAt(p, 1) == second {
+		t.Fatalf("recycle did not re-enroll every exit: %v", p.Status())
+	}
+	for time.Now().Before(deadline) && p.Status()["recycling"] == true {
+		time.Sleep(time.Millisecond)
+	}
+	if p.Status()["recycling"] != false {
+		t.Fatalf("recycling = %v after every recycle op finished, want false", p.Status()["recycling"])
+	}
 	waitHealthy(t, p, 2)
 }
 
