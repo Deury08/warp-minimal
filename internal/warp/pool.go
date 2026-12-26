@@ -75,19 +75,21 @@ type poolOptions struct {
 }
 
 type Pool struct {
-	mu          sync.Mutex
-	config      PoolConfig
-	exits       []*Exit
-	desired     int // wanted membership size; add/remove changes it and persists it
-	starting    int // enrollments in flight right now
-	healthy     int
-	coolingDown int
-	ops         map[*Exit]*exitOp // in-flight operation per exit; distinct exits run in parallel
-	retrying    map[*Exit]bool
-	membership  MembershipStore
-	stopped     chan struct{}
-	closeOnce   sync.Once
-	wake        chan struct{} // buffered(1): tells the reconciler the desired membership changed
+	mu            sync.Mutex
+	config        PoolConfig
+	exits         []*Exit
+	standby       []*Exit // enrolled reserves: no new traffic, not in exits nor desired
+	standbyTarget int
+	desired       int // wanted membership size; add/remove changes it and persists it
+	starting      int // enrollments in flight right now
+	healthy       int
+	coolingDown   int
+	ops           map[*Exit]*exitOp // in-flight operation per exit; distinct exits run in parallel
+	retrying      map[*Exit]bool
+	membership    MembershipStore
+	stopped       chan struct{}
+	closeOnce     sync.Once
+	wake          chan struct{} // buffered(1): tells the reconciler the desired membership changed
 
 	factory          exitFactory
 	fillRetryInitial time.Duration
@@ -130,10 +132,19 @@ func newPoolWith(cfg PoolConfig, opt poolOptions) *Pool {
 	if desired > MaxPoolSize {
 		desired = MaxPoolSize
 	}
+	standbyTarget := cfg.Standby
+	if standbyTarget < 0 {
+		standbyTarget = 0
+	}
+	if standbyTarget > MaxPoolSize {
+		standbyTarget = MaxPoolSize
+	}
 
 	p := &Pool{
 		config:           cfg,
 		exits:            make([]*Exit, 0, desired),
+		standby:          make([]*Exit, 0, standbyTarget),
+		standbyTarget:    standbyTarget,
 		desired:          desired,
 		ops:              make(map[*Exit]*exitOp),
 		retrying:         make(map[*Exit]bool),
@@ -226,14 +237,35 @@ func (p *Pool) Fail(exit *Exit, reason string) {
 		return
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if !exit.Cooldown.IsZero() {
 		// Already failed (onDead plus a dial error on the same exit): its
 		// replacement is running and the counters are already accounted for.
+		p.mu.Unlock()
 		return
 	}
 	exit.streams = 0
 	exit.Cooldown = time.Now().Add(cooldownDuration)
+
+	// A dead standby reserve is dropped from the reserve set, never replaced as
+	// a member: the reconciler enrolls a fresh reserve instead.
+	inStandby := false
+	for i, e := range p.standby {
+		if e == exit {
+			p.standby = append(p.standby[:i], p.standby[i+1:]...)
+			inStandby = true
+			break
+		}
+	}
+	if inStandby {
+		p.signalWakeLocked()
+		p.mu.Unlock()
+		if exit.Tunnel() != nil {
+			exit.Tunnel().Close()
+		}
+		log.Printf("WARP standby exit %s failed: %s; replenishing reserve", exit.ID, reason)
+		return
+	}
+
 	// A make-before-break swap already carries its own replacement enrollment:
 	// suppressing the auto-replace keeps a dead target from racing a second
 	// enrollment for the same seat. The swap goroutine retires the target once
@@ -245,14 +277,50 @@ func (p *Pool) Fail(exit *Exit, reason string) {
 	if !mbb {
 		go p.replaceExit(exit)
 	}
+	p.mu.Unlock()
 	log.Printf("WARP exit %s failed: %s (cooldown %v)", exit.ID, reason, cooldownDuration)
 }
 
+// SupportsStandby reports that this pool can keep hot reserves (config standby).
+func (p *Pool) SupportsStandby() bool { return true }
+
+// takeStandbyLocked pops a usable reserve from the reserve set (or drops stale
+// ones). p.mu held.
+func (p *Pool) takeStandbyLocked() *Exit {
+	for len(p.standby) > 0 {
+		last := len(p.standby) - 1
+		reserve := p.standby[last]
+		p.standby = p.standby[:last]
+		if reserve != nil && reserve.Cooldown.IsZero() && reserve.Tunnel() != nil && !reserve.removing {
+			return reserve
+		}
+	}
+	return nil
+}
+
+// promoteStandbyLocked moves a healthy reserve into the membership when a member
+// seat is open: promotion costs no enrollment, so capacity never waits on the
+// registration path. p.mu held.
+func (p *Pool) promoteStandbyLocked() *Exit {
+	if p.membersLocked() >= p.desired {
+		return nil
+	}
+	reserve := p.takeStandbyLocked()
+	if reserve == nil {
+		return nil
+	}
+	p.exits = append(p.exits, reserve)
+	p.recountLocked()
+	return reserve
+}
+
 // reconcile is the single reconciler that keeps the desired membership enrolled
-// (`desired` exits that are not being removed). It never gives up: a transient
-// enrollment failure only delays convergence, so the pool recovers on its own
-// when the network returns instead of staying short until a restart. Contrast
-// replaceExit, which handles an exit that exists but broke.
+// (`desired` exits that are not being removed) plus the configured hot reserves.
+// It promotes a usable reserve into an open seat first (no enrollment on the
+// critical path) and only enrolls when nothing is left to promote. It never gives
+// up: a transient enrollment failure only delays convergence, so the pool
+// recovers on its own when the network returns instead of staying short until a
+// restart. Contrast replaceExit, which handles an exit that exists but broke.
 func (p *Pool) reconcile() {
 	delay := p.fillRetryInitial
 	attempt := 0
@@ -265,14 +333,19 @@ func (p *Pool) reconcile() {
 
 		p.mu.Lock()
 		closed := p.closedLocked()
-		members := p.membersLocked()
-		need := p.desired - members
+		promoted := p.promoteStandbyLocked()
+		needMember := p.membersLocked() < p.desired
+		needStandby := len(p.standby) < p.standbyTarget
 		p.mu.Unlock()
 		if closed {
 			return
 		}
-		if need <= 0 {
-			// Membership is satisfied; wait for a desired change (add/remove).
+		if promoted != nil {
+			log.Printf("WARP standby %s promoted to the pool (no enrollment needed)", promoted.ID)
+			continue
+		}
+		if !needMember && !needStandby {
+			// Membership and reserves are satisfied; wait for a change.
 			attempt = 0
 			delay = p.fillRetryInitial
 			select {
@@ -295,20 +368,32 @@ func (p *Pool) reconcile() {
 		exit, err := p.buildExit(context.Background())
 		p.mu.Lock()
 		p.starting--
-		accept := err == nil && !p.closedLocked() && p.membersLocked() < p.desired
-		if accept {
-			p.exits = append(p.exits, exit)
-			p.recountLocked()
+		outcome := ""
+		if err == nil && !p.closedLocked() {
+			switch {
+			case p.membersLocked() < p.desired:
+				p.exits = append(p.exits, exit)
+				p.recountLocked()
+				outcome = "member"
+			case len(p.standby) < p.standbyTarget:
+				p.standby = append(p.standby, exit)
+				outcome = "standby"
+			}
 		}
 		p.mu.Unlock()
 		if err == nil {
 			attempt = 0
 			delay = p.fillRetryInitial
-			if accept {
+			switch outcome {
+			case "member":
 				log.Printf("WARP exit %s ready at %s", exit.ID, exit.IPv6)
-			} else if exit.Tunnel() != nil {
-				// Membership shrank while enrolling: never leak the tunnel.
-				exit.Tunnel().Close()
+			case "standby":
+				log.Printf("WARP standby exit %s ready at %s", exit.ID, exit.IPv6)
+			default:
+				if exit.Tunnel() != nil {
+					// Membership shrank while enrolling: never leak the tunnel.
+					exit.Tunnel().Close()
+				}
 			}
 			continue
 		}
@@ -633,6 +718,26 @@ func (p *Pool) completeOp(target *Exit) {
 // capacity while the replacement registers, and a failed enrollment aborts the
 // swap without touching the old exit.
 func (p *Pool) swapMakeBeforeBreak(target *Exit) {
+	// With a hot reserve available, promotion is the replacement: it is already
+	// enrolled and healthy, so the swap finishes without an enrollment on the
+	// critical path and usable capacity never drops below desired.
+	p.mu.Lock()
+	reserve := p.takeStandbyLocked()
+	if reserve != nil {
+		p.exits = append(p.exits, reserve)
+		p.recountLocked()
+		p.signalWakeLocked() // replenish the reserve in the background
+	}
+	p.mu.Unlock()
+	if reserve != nil {
+		log.Printf("WARP swap for %s: promoted standby %s; draining the old exit", target.ID, reserve.ID)
+		if !p.waitDrained(target) {
+			return
+		}
+		p.retireExit(target)
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), registrationTimeout)
 	replacement, err := p.buildExit(ctx)
 	cancel()
@@ -942,6 +1047,11 @@ func (p *Pool) statusLocked() map[string]any {
 		exits[i] = fmt.Sprintf("%s (%s, served=%d, streams=%d)", e.ID, e.stateLocked(), e.servedCount(), e.streams)
 	}
 
+	standby := make([]string, len(p.standby))
+	for i, e := range p.standby {
+		standby[i] = fmt.Sprintf("%s (%s, served=%d, streams=%d)", e.ID, e.stateLocked(), e.servedCount(), e.streams)
+	}
+
 	return map[string]any{
 		"pool_size":    p.config.PoolSize,
 		"desired":      p.desired,
@@ -951,6 +1061,7 @@ func (p *Pool) statusLocked() map[string]any {
 		"healthy":      p.healthy,
 		"cooling_down": p.coolingDown,
 		"exits":        exits,
+		"standby":      standby,
 	}
 }
 
@@ -963,6 +1074,12 @@ func (p *Pool) Close() {
 			e.Tunnel().Close()
 		}
 	}
+	for _, e := range p.standby {
+		if e != nil && e.Tunnel() != nil {
+			e.Tunnel().Close()
+		}
+	}
 	p.exits = nil
+	p.standby = nil
 	p.recountLocked()
 }

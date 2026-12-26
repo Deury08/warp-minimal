@@ -62,8 +62,8 @@ func TestHealthDeclaresExitControlWithoutBreakingExits(t *testing.T) {
 	if !ok || len(modes) != 2 || modes[0] != "make-before-break" || modes[1] != "drain-then-enroll" {
 		t.Fatalf("exit_control.swap_modes = %v, want [make-before-break drain-then-enroll]", ctrl["swap_modes"])
 	}
-	if ctrl["add"] != true || ctrl["remove"] != true {
-		t.Fatalf("exit_control add/remove = %v/%v, want true/true", ctrl["add"], ctrl["remove"])
+	if ctrl["add"] != true || ctrl["remove"] != true || ctrl["standby"] != true {
+		t.Fatalf("exit_control add/remove/standby = %v/%v/%v, want true/true/true", ctrl["add"], ctrl["remove"], ctrl["standby"])
 	}
 }
 
