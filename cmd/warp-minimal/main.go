@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -31,6 +32,9 @@ type Config struct {
 	// resolver. It exists because a CGO_ENABLED=0 build resolves through
 	// /etc/resolv.conf, which hosts like Android/Termux do not have.
 	DNS string `json:"dns"`
+	// MembershipFile overrides the membership state file path. Empty keeps the
+	// default: membership.json next to the loaded config.
+	MembershipFile string `json:"membership_file,omitempty"`
 }
 
 // buildVersion identifies the binary. It must move whenever new code could be
@@ -166,7 +170,22 @@ func main() {
 	var pool appPool
 	var egressPool warp.EgressPool
 	if useMasque {
-		p, err := warp.NewPool(warp.PoolConfig{PoolSize: cfg.PoolSize, Resolver: resolver})
+		membershipPath := cfg.MembershipFile
+		if membershipPath == "" {
+			membershipPath = filepath.Join(filepath.Dir(*configPath), "membership.json")
+		}
+		store := warp.NewFileMembershipStore(membershipPath, cfg.Stack)
+		desired := cfg.PoolSize
+		if loaded, ok := store.Load(); ok {
+			desired = loaded
+			log.Printf("config: membership %s loaded: desired=%d (overrides pool_size=%d)", membershipPath, loaded, cfg.PoolSize)
+		}
+		p, err := warp.NewPool(warp.PoolConfig{
+			PoolSize:   cfg.PoolSize,
+			Desired:    desired,
+			Membership: store,
+			Resolver:   resolver,
+		})
 		if err != nil {
 			log.Fatalf("create warp pool: %v", err)
 		}
@@ -325,10 +344,16 @@ func healthHandler(pool WGPoolStatuser, stackLabel string) http.HandlerFunc {
 		if _, ok := pool.(exitFacts); ok {
 			caps["exits"] = true
 		}
+		ctrl := map[string]any{}
 		if _, ok := pool.(swappable); ok {
-			caps["exit_control"] = map[string]any{
-				"swap_modes": []string{warp.SwapModeMakeBeforeBreak, warp.SwapModeDrainThenEnroll},
-			}
+			ctrl["swap_modes"] = []string{warp.SwapModeMakeBeforeBreak, warp.SwapModeDrainThenEnroll}
+		}
+		if _, ok := pool.(manageable); ok {
+			ctrl["add"] = true
+			ctrl["remove"] = true
+		}
+		if len(ctrl) > 0 {
+			caps["exit_control"] = ctrl
 		}
 		if len(caps) > 0 {
 			status["capabilities"] = caps
@@ -375,6 +400,13 @@ func recycleHandler(pool WGPoolStatuser) http.HandlerFunc {
 // la tiene: el pool WireGuard no la implementa y /swap responde 501 ahí.
 type swappable interface {
 	Swap(targetID, mode string) (started bool, status map[string]any, reason string)
+}
+
+// manageable es la capacidad opcional de alta/baja dinámica de salidas
+// (POST /exits, DELETE /exit/<id>). ausente = legacy para esos verbos.
+type manageable interface {
+	AddExits(count int) (requested, desired int, reason string)
+	RemoveExit(id string, drain bool) (desired int, reason string)
 }
 
 // swapHandler rotates exactly one egress exit. The relay uses it after an
@@ -535,40 +567,109 @@ func exitsHandler(pool appPool) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			http.Error(w, "method not allowed; use GET", http.StatusMethodNotAllowed)
-			return
+		switch r.Method {
+		case http.MethodGet:
+			fifo := factObserveFIFO(r)
+			timeout := factObserverTimeout
+			if fifo {
+				timeout = factObserverTimeoutFIFO
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), timeout)
+			defer cancel()
+			if sel, ok := pool.(exitFactsSerial); ok {
+				writeJSON(w, http.StatusOK, sel.ExitFactsSelect(ctx, factSelection(r)))
+				return
+			}
+			writeJSON(w, http.StatusOK, facts.ExitFacts(ctx))
+		case http.MethodPost:
+			mg, ok := pool.(manageable)
+			if !ok {
+				writeJSON(w, http.StatusNotImplemented, map[string]any{"ok": false, "error": "not_implemented"})
+				return
+			}
+			// Empty body is valid: count defaults to 1.
+			count := 1
+			if r.Body != nil {
+				var req struct {
+					Count *int `json:"count"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_count"})
+					return
+				}
+				if req.Count != nil {
+					count = *req.Count
+				}
+			}
+			requested, desired, reason := mg.AddExits(count)
+			writeMemberResult(w, http.StatusAccepted, reason, map[string]any{
+				"ok":        true,
+				"requested": requested,
+				"desired":   desired,
+			})
+		default:
+			http.Error(w, "method not allowed; use GET or POST", http.StatusMethodNotAllowed)
 		}
-		fifo := factObserveFIFO(r)
-		timeout := factObserverTimeout
-		if fifo {
-			timeout = factObserverTimeoutFIFO
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), timeout)
-		defer cancel()
-		if sel, ok := pool.(exitFactsSerial); ok {
-			writeJSON(w, http.StatusOK, sel.ExitFactsSelect(ctx, factSelection(r)))
-			return
-		}
-		writeJSON(w, http.StatusOK, facts.ExitFacts(ctx))
 	}
 }
 
-// exitHandler publica los hechos de UNA exit. 404 si ese id no existe.
+// writeMemberResult responde el contrato de alta/baja: 202 con el cuerpo dado
+// cuando la razón está vacía, o el código/reason correspondiente cuando no.
+func writeMemberResult(w http.ResponseWriter, okCode int, reason string, body map[string]any) {
+	if reason == "" {
+		writeJSON(w, okCode, body)
+		return
+	}
+	code := http.StatusInternalServerError
+	switch reason {
+	case "invalid_count":
+		code = http.StatusBadRequest
+	case "unknown_exit":
+		code = http.StatusNotFound
+	case "no_standby", "op_in_progress":
+		code = http.StatusConflict
+	case "state_write_failed":
+		code = http.StatusInternalServerError
+	default:
+		code = http.StatusInternalServerError
+	}
+	writeJSON(w, code, map[string]any{"ok": false, "error": reason})
+}
+
+// exitHandler publica los hechos de UNA exit (GET) y la da de baja (DELETE).
+// 404 si ese id no existe; ?drain=false corta solo los streams de esa salida.
 func exitHandler(pool appPool) http.HandlerFunc {
 	facts, ok := pool.(exitFacts)
 	if !ok {
 		return func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			http.Error(w, "method not allowed; use GET", http.StatusMethodNotAllowed)
+		switch r.Method {
+		case http.MethodGet, http.MethodDelete:
+		default:
+			http.Error(w, "method not allowed; use GET or DELETE", http.StatusMethodNotAllowed)
 			return
 		}
 		id := strings.TrimPrefix(r.URL.Path, "/exit/")
 		// Un id con "/" o vacío no es una exit: 404 antes de tocar el pool.
 		if id == "" || strings.Contains(id, "/") {
 			http.NotFound(w, r)
+			return
+		}
+		if r.Method == http.MethodDelete {
+			mg, ok := pool.(manageable)
+			if !ok {
+				writeJSON(w, http.StatusNotImplemented, map[string]any{"ok": false, "error": "not_implemented"})
+				return
+			}
+			// Drena por defecto; sólo el valor exacto "false" pide corte inmediato.
+			drain := !strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("drain")), "false")
+			desired, reason := mg.RemoveExit(id, drain)
+			writeMemberResult(w, http.StatusAccepted, reason, map[string]any{
+				"ok":      true,
+				"removed": id,
+				"desired": desired,
+			})
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), factObserverTimeout)

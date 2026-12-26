@@ -108,8 +108,24 @@ The userspace WireGuard stack (UDP 2408, 25s keepalive) remains available as
    the same make-before-break swap over every exit, so each one enrolls its
    replacement while its live streams finish (120s cap) instead of cutting them
    immediately.
-
----
+9. **Hot membership** — `POST /exits` (optional body `{"count": N}`, default 1)
+   grows the desired membership and answers `202 {"ok":true,"requested":N,
+   "desired":M}`; the new exits are enrolled asynchronously by the reconciler and
+   appear in the status once up. `DELETE /exit/<id>` removes one exit, draining
+   its live streams first (120s cap) unless `?drain=false`, which cuts only that
+   exit's streams; answers `202 {"ok":true,"removed":"<id>","desired":M}`.
+   Refusals: `404 unknown_exit`, `409 no_standby` (last usable exit / last desired
+   seat), `409 op_in_progress` (the exit already carries a swap/recycle/remove),
+   `500 state_write_failed` (membership persist failed, pool unchanged). Membership
+   persists in `membership.json` next to the loaded config (override
+   `membership_file`): only `{version, stack, desired, standby}`, no secrets,
+   written atomically before memory changes. On startup a valid file's `desired`
+   overrides `pool_size`; an absent or invalid file (wrong version, foreign stack,
+   unknown field, desired outside `[1, 64]`) is logged once and ignored in favour
+   of `pool_size`, and never blocks startup. Delete the file to fall back to the
+   config. `/health` adds the additive keys `desired`, `starting` and the state
+   `removing` (precedence `removing > draining > cooldown > starting > in_use >
+   healthy`); `capabilities.exit_control` gains `add: true` and `remove: true`.
 
 ## Quick Start
 
@@ -167,6 +183,7 @@ The binary ships with working defaults. **No config file is required**: with no
 | `health_path` | `/health` | Health endpoint path. Must start with `/` |
 | `log_path` | *(next to the binary)* | Where log lines are mirrored (`warp-minimal.log` beside the executable by default). Use an absolute path when the install directory is not writable |
 | `dns` | *(platform resolver)* | Literal `host:port` of the DNS server every outbound lookup must use: registration, MASQUE enrollment, and every `CONNECT` target. It exists because a `CGO_ENABLED=0` build (every published release) resolves through `/etc/resolv.conf`, which some hosts do not have. Empty keeps the system resolver, i.e. today's behaviour; the `-dns` flag overrides this key |
+| `membership_file` | *(next to the config)* | Path of the membership state file (`membership.json` in the config's directory by default). A valid file's `desired` overrides `pool_size` at startup; delete it to go back to the config |
 
 > **Host without `/etc/resolv.conf`?** (Android/Termux, minimal containers) A
 > `CGO_ENABLED=0` build resolves through `/etc/resolv.conf` and fails at
@@ -274,8 +291,11 @@ curl http://127.0.0.1:8789/health
 
 Each entry has a fixed shape, `<full id> (<state>, served=N, streams=N)`, with
 no optional fields. The states are `starting`, `healthy`, `in_use`, `draining`,
-`cooldown`; `draining` outranks `cooldown`, so an exit being swapped stays
-visible even if its tunnel dies mid-swap.
+`removing`, `cooldown`, with precedence `removing > draining > cooldown >
+starting > in_use > healthy`; `draining` outranks `cooldown`, so an exit being
+swapped stays visible even if its tunnel dies mid-swap. `/health` also carries
+the additive keys `desired` (wanted membership) and `starting` (enrollments in
+flight).
 
 > Exit ids are full-length: two enrollments made seconds apart share their
 > leading hex digits, so a truncated prefix cannot tell a rotation from no
@@ -294,8 +314,21 @@ diff only for an exit whose state and tunnel are still valid.
 `/health` advertises the optional surfaces this binary can serve:
 
 ```json
-"capabilities": { "exits": true }
+"capabilities": {
+  "exits": true,
+  "exit_control": {
+    "add": true,
+    "remove": true,
+    "swap_modes": ["make-before-break", "drain-then-enroll"]
+  }
+}
 ```
+
+The `exit_control` object is the sibling key for the new verbs (`add`,
+`remove`, `swap_modes`; `standby` lands with hot standby). `capabilities.exits`
+stays the exact boolean `true` — current relays read `true` or absence, and an
+object there would turn their preferred routing off. `exit_control` absent means
+legacy: consumers must not call add/remove against such a build.
 
 The key is **absent**, not `false`, when the running build cannot serve
 `/exits` (the userspace WireGuard pool does not implement per-exit facts). The
@@ -387,7 +420,7 @@ curl http://127.0.0.1:8789/exit/warp-18e5118a93b5c804
 | Field | Meaning |
 |-------|---------|
 | `id` | Full exit id, shaped `warp-<hex>` |
-| `state` | Exactly one of `healthy`, `in_use`, `draining`, `cooldown`, `starting` (see below) |
+| `state` | Exactly one of `healthy`, `in_use`, `draining`, `removing`, `cooldown`, `starting` (see below) |
 | `served` | `CONNECT` tunnels this exit established. Monotonic per exit and never reset — a recycle replaces the exits, so a fresh exit starts its own count at `0` |
 | `streams` | TCP flows in flight through this exit right now (exits are shared, so any number can ride one) |
 | `created_at` | When the exit was enrolled, epoch seconds |
@@ -413,14 +446,17 @@ Rules a consumer must code against:
   eligible exit that is already carrying flows reports `in_use` instead; both
   describe eligibility, neither is a reachability probe: traffic through a
   `healthy` exit can still fail upstream.
-- `state` is exactly one of `healthy`, `in_use`, `draining`, `cooldown`,
-  `starting`. `draining` outranks `cooldown`, so an exit being swapped stays
-  visible as `draining` even if its tunnel dies mid-swap.
+- `state` is exactly one of `healthy`, `in_use`, `draining`, `removing`,
+  `cooldown`, `starting`, with precedence `removing > draining > cooldown >
+  starting > in_use > healthy`. `draining` outranks `cooldown`, so an exit being
+  swapped stays visible as `draining` even if its tunnel dies mid-swap.
 - **`/exit/<id>` for an unknown id answers `404` with a plain-text body,
   `404 page not found`.** Read the status code, not the body: a body-shaped
   check will misread a missing route as success.
-- **A non-`GET` method on `/exits` or `/exit/<id>` answers `405`**
-  (`method not allowed; use GET`).
+- **Methods**: `/exits` accepts `GET` (facts) and `POST` (add exits); `/exit/<id>`
+  accepts `GET` (facts) and `DELETE` (remove). Any other method answers `405`;
+  `POST /exits` and `DELETE /exit/<id>` answer `501` on a pool without the
+  membership verbs (`capabilities.exit_control.add` / `.remove` absent).
 - **A stack without this capability answers `404`, not `500`**, for both routes
   and for every method — check `capabilities.exits` in `/health` rather than
   interpreting the 404.
@@ -608,6 +644,7 @@ protocol notes of [`Diniboy1123/usque`](https://github.com/Diniboy1123/usque)
 - `-version` reports `v0.4.0 (<short commit>)`
 
 ### Unreleased
+- **Hot membership (`POST /exits`, `DELETE /exit/<id>`)**: the pool keeps a desired membership that survives restarts (`membership.json`, atomic write before memory changes, strict validation, invalid/absent falls back to `pool_size` with one log line). Adds and removes are async like `/swap`, drain only the affected exit (or cut it with `?drain=false`) and never touch the others; refusals are `404 unknown_exit`, `409 no_standby`, `409 op_in_progress`, `500 state_write_failed`. `/health` adds `desired`, `starting`, the `removing` state, and `capabilities.exit_control.add/remove`
 - **`POST /swap` defaults to make-before-break**: the replacement is enrolled before the old exit is retired, and the old exit is closed only after its live streams drain (120s cap). If the enrollment fails the swap aborts and the old exit keeps serving, so the pool never loses capacity to a failed swap. `"mode":"drain-then-enroll"` keeps the previous drain-first sequence, an unknown mode answers `400 {"ok":false,"error":"invalid_mode"}`, and `/recycle` fans out the same make-before-break swap across every exit
 - **`/health` declares `capabilities.exit_control.swap_modes`**: `capabilities.exits` stays the exact boolean `true` (an object there would turn preferred routing off in current relays), and the new verbs are announced in the sibling `exit_control` key; absent means legacy
 - **`POST /swap` rotates one exit instead of the whole pool**: the target exit is marked `draining` (no new requests), its live streams finish up to a 120s cap, and only that exit is re-enrolled. `/recycle` fans out the same per-exit swap across every exit, so each drains its own streams instead of cutting them immediately; a swap burns one enrollment instead of one per exit. `409 no_standby` when the swap would leave no usable exit, `404 unknown_exit` for an id the pool does not have
