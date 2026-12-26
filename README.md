@@ -230,7 +230,7 @@ The file is an **override**, not a requirement:
 ./warp-minimal -print-config        # effective config as JSON (defaults, or defaults + file)
 ./warp-minimal -config my.json      # override from a file
 ./warp-minimal -dns 1.1.1.1:53      # every outbound lookup goes to this DNS server
-./warp-minimal -version             # warp-minimal v0.4.0 (<short commit>)
+./warp-minimal -version             # warp-minimal v0.5.1 (<short commit>)
 ```
 
 Copy [`config.example.json`](config.example.json) as a starting point. The startup
@@ -662,7 +662,7 @@ protocol notes of [`Diniboy1123/usque`](https://github.com/Diniboy1123/usque)
 - **Origin-form requests now dial their `Host` header**: `proxyRequest` read only `r.URL.Host`, which is empty for origin-form (`GET /path` — what browsers, probes and misaimed health checks send), so the address became `:80`, the dial failed and the failure was charged to the exit: 30 minutes of cooldown plus a replacement, which with `pool_size: 1` is a total outage. Origin-form now falls back to `r.Host`, and a request with no authority at all answers `400` without touching the pool. A real dial failure against a well-formed target still marks the exit, so dead-exit detection is not silenced
 - `-version` reports `v0.4.0 (<short commit>)`
 
-### Unreleased
+### v0.5.1 (2026-12-26)
 - **WireGuard pool parity**: stream counting on `exitWG` (`Acquire`/`Release`) and `Swap`/`AddExits`/`RemoveExit` with the same HTTP contract, reasons and `membership.json` persistence; `capabilities.exit_control` declares `add`/`remove`/`swap_modes` (no `exits` facts, no `standby` on WireGuard)
 - **Hot standby reserves (`standby: N` in config, default `0`)**: the pool keeps `N` enrolled, healthy reserves out of `exits[]`, eligible for no traffic and outside `desired`; a swap or an add promotes a reserve under the lock with no enrollment on the critical path, so capacity never drops below `desired`, and the reconciler replenishes the reserve in the background. A dead reserve is dropped and replaced without touching the membership. `/health` publishes `standby[]` and `capabilities.exit_control.standby`
 - **Hot membership (`POST /exits`, `DELETE /exit/<id>`)**: the pool keeps a desired membership that survives restarts (`membership.json`, atomic write before memory changes, strict validation, invalid/absent falls back to `pool_size` with one log line). Adds and removes are async like `/swap`, drain only the affected exit (or cut it with `?drain=false`) and never touch the others; refusals are `404 unknown_exit`, `409 no_standby`, `409 op_in_progress`, `500 state_write_failed`. `/health` adds `desired`, `starting`, the `removing` state, and `capabilities.exit_control.add/remove`
@@ -670,6 +670,10 @@ protocol notes of [`Diniboy1123/usque`](https://github.com/Diniboy1123/usque)
 - **`/health` declares `capabilities.exit_control.swap_modes`**: `capabilities.exits` stays the exact boolean `true` (an object there would turn preferred routing off in current relays), and the new verbs are announced in the sibling `exit_control` key; absent means legacy
 - **`POST /swap` rotates one exit instead of the whole pool**: the target exit is marked `draining` (no new requests), its live streams finish up to a 120s cap, and only that exit is re-enrolled. `/recycle` fans out the same per-exit swap across every exit, so each drains its own streams instead of cutting them immediately; a swap burns one enrollment instead of one per exit. `409 no_standby` when the swap would leave no usable exit, `404 unknown_exit` for an id the pool does not have
 - **Per-exit operations run in parallel**: `/swap` and `/recycle` are recorded as one op per exit, so two swaps on different exits proceed concurrently; a second swap on the same exit answers `409 {"ok":false,"error":"swap_in_progress"}` and a recycle skips an exit already carrying an op instead of duplicating it
+- `-version` reports `v0.5.1 (<short commit>)`
+
+### v0.5.0 (2026-12-21)
+
 - **`CONNECT` replies carry `X-Warp-Exit: <full exit id>`**: for HTTPS the proxy only tunnels ciphertext and can never read the upstream status, so the reply is the only place it can attribute a request to an exit. A caller that sees a rate limit can now rotate the exit that caused it
 - **`/health` reports a `draining` exit** and stops counting it as healthy, since it is not available for new work
 - **Pool bootstrap no longer gives up**: enrollment is owned by a single reconciler that retries forever with exponential backoff (10s → 60s cap, logging thinned after 5 attempts), driven by `pool_size`. Previously each slot retried 3 times and then stopped for the life of the process, which is how a `pool_size: 2` pool ended up serving on one exit until a restart

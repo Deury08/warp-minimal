@@ -146,7 +146,7 @@ El archivo es un **override**, no un requisito:
 ```bash
 ./warp-minimal -print-config        # config efectiva en JSON (defaults, o defaults + archivo)
 ./warp-minimal -config mi.json      # override desde un archivo
-./warp-minimal -version             # warp-minimal v0.4.0 (<commit corto>)
+./warp-minimal -version             # warp-minimal v0.5.1 (<commit corto>)
 ```
 
 Copiá [`config.example.json`](config.example.json) como punto de partida. El log de
@@ -468,13 +468,15 @@ con uno en curso.
 
 ## Registro de cambios
 
-### Sin publicar
+### v0.5.1 (2026-12-26)
 - **Paridad WireGuard**: conteo de streams en `exitWG` (`Acquire`/`Release`) y `Swap`/`AddExits`/`RemoveExit` con el mismo contrato HTTP, razones y persistencia en `membership.json`; `capabilities.exit_control` declara `add`/`remove`/`swap_modes` (sin hechos `exits` ni `standby` en WireGuard)
 - **Reservas calientes (`standby: N` en config, default `0`)**: el pool mantiene `N` reservas inscriptas y sanas fuera de `exits[]`, no elegibles para tráfico y fuera de `desired`; un swap o un alta promueve una reserva bajo lock sin inscripción en el camino crítico, así la capacidad nunca baja de `desired`, y el reconciliador repone la reserva en segundo plano. Una reserva muerta se saca y se reemplaza sin tocar la membresía. `/health` publica `standby[]` y `capabilities.exit_control.standby`
 - **Membresía en caliente (`POST /exits`, `DELETE /exit/<id>`)**: el pool mantiene una membresía deseada que sobrevive reinicios (`membership.json`, escritura atómica antes de mutar memoria, validación estricta, inválido/ausente cae a `pool_size` con un log de una línea). Altas y bajas son asíncronas como `/swap`, drenan (o cortan con `?drain=false`) sólo la salida afectada sin tocar las demás; rechazos `404 unknown_exit`, `409 no_standby`, `409 op_in_progress`, `500 state_write_failed`. `/health` suma `desired`, `starting`, el estado `removing` y `capabilities.exit_control.add/remove`
 - **`POST /swap` pasa a make-before-break por defecto**: el reemplazo se enrola antes de retirar la salida vieja, y la vieja se cierra recién cuando sus streams vivos drenan (tope 120 s); si el enrolamiento falla, el swap aborta y la vieja sigue sirviendo, así el pool no pierde capacidad por un swap fallido. `"mode":"drain-then-enroll"` conserva la secuencia previa (drenar primero), un modo desconocido responde `400 {"ok":false,"error":"invalid_mode"}` y `/recycle` reparte el mismo swap make-before-break sobre todas las salidas
 - **`/health` declara `capabilities.exit_control.swap_modes`**: `capabilities.exits` sigue siendo el booleano exacto `true` (un objeto ahí apagaría el routing preferido de los relays actuales) y los verbos nuevos se anuncian en la clave hermana `exit_control`; ausente = legacy
 - **Operaciones por salida en paralelo**: `/swap` y `/recycle` se registran como una op por salida, así que dos swaps sobre salidas distintas corren a la vez; un segundo swap sobre la misma salida responde `409 {"ok":false,"error":"swap_in_progress"}`. `/recycle` pasa a ser un fan-out concurrente de swaps por salida: cada salida drena sus streams vivos (tope 120 s) antes de re-inscribirse, en lugar de cortarlos de inmediato, y una salida con una op en curso se saltea sin duplicarse. El formato de `exits[]`, las claves de `/health` y el contrato de `/recycle` (`202`, `recycling`, `started`, `ok == started`) no cambian
+
+- `-version` reporta `v0.5.1 (<commit corto>)`
 
 ### v0.4.0 (2026-11-14)
 - **`GET /exits` y `GET /exit/<id>`: la superficie HTTP ahora publica hechos por salida en JSON**, no sólo los strings `"<id> (<estado>, served=N, streams=N)"` embebidos en `/health`. Cada hecho trae `state`, `served`, `streams`, `created_at`, `cooldown_until`, `in_use_since`, el `ip`/`family`/`observed_at` de egress observado y el último `trace`. Las marcas de tiempo son epoch en SEGUNDOS donde `0` significa "no aplica"; `ip`, `family` y `observed_at` se omiten cuando no se conocen; `/exit/<id>` responde `404` para un id desconocido y `405` para un método distinto de `GET`; un stack sin la capacidad responde `404`, nunca `500`
