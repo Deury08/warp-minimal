@@ -40,6 +40,7 @@ type exitOpKind string
 const (
 	opSwap    exitOpKind = "swap"
 	opRecycle exitOpKind = "recycle"
+	opRemove  exitOpKind = "remove"
 )
 
 // Swap modes accepted by POST /swap. An empty mode means the default,
@@ -77,12 +78,16 @@ type Pool struct {
 	mu          sync.Mutex
 	config      PoolConfig
 	exits       []*Exit
+	desired     int // wanted membership size; add/remove changes it and persists it
+	starting    int // enrollments in flight right now
 	healthy     int
 	coolingDown int
 	ops         map[*Exit]*exitOp // in-flight operation per exit; distinct exits run in parallel
 	retrying    map[*Exit]bool
+	membership  MembershipStore
 	stopped     chan struct{}
 	closeOnce   sync.Once
+	wake        chan struct{} // buffered(1): tells the reconciler the desired membership changed
 
 	factory          exitFactory
 	fillRetryInitial time.Duration
@@ -118,12 +123,23 @@ func newPoolWith(cfg PoolConfig, opt poolOptions) *Pool {
 		opt.replaceMax = replaceRetryMaxDelay
 	}
 
+	desired := cfg.Desired
+	if desired <= 0 {
+		desired = cfg.PoolSize
+	}
+	if desired > MaxPoolSize {
+		desired = MaxPoolSize
+	}
+
 	p := &Pool{
 		config:           cfg,
-		exits:            make([]*Exit, 0, cfg.PoolSize),
+		exits:            make([]*Exit, 0, desired),
+		desired:          desired,
 		ops:              make(map[*Exit]*exitOp),
 		retrying:         make(map[*Exit]bool),
+		membership:       cfg.Membership,
 		stopped:          make(chan struct{}),
+		wake:             make(chan struct{}, 1),
 		factory:          opt.factory,
 		fillRetryInitial: opt.fillRetryInitial,
 		fillRetryMax:     opt.fillRetryMax,
@@ -135,7 +151,7 @@ func newPoolWith(cfg PoolConfig, opt poolOptions) *Pool {
 	// A single reconciler owns filling: two enrollments racing on the same
 	// slice could append one exit and overwrite it with the other, leaving
 	// len(exits) short of pool_size while healthy still counted both.
-	go p.fill()
+	go p.reconcile()
 
 	return p
 }
@@ -232,11 +248,12 @@ func (p *Pool) Fail(exit *Exit, reason string) {
 	log.Printf("WARP exit %s failed: %s (cooldown %v)", exit.ID, reason, cooldownDuration)
 }
 
-// fill is the single reconciler that keeps pool_size exits enrolled. It never
-// gives up: a transient enrollment failure only delays convergence, so the pool
-// recovers on its own when the network returns instead of staying short until a
-// restart. Contrast replaceExit, which handles an exit that exists but broke.
-func (p *Pool) fill() {
+// reconcile is the single reconciler that keeps the desired membership enrolled
+// (`desired` exits that are not being removed). It never gives up: a transient
+// enrollment failure only delays convergence, so the pool recovers on its own
+// when the network returns instead of staying short until a restart. Contrast
+// replaceExit, which handles an exit that exists but broke.
+func (p *Pool) reconcile() {
 	delay := p.fillRetryInitial
 	attempt := 0
 	for {
@@ -247,26 +264,52 @@ func (p *Pool) fill() {
 		}
 
 		p.mu.Lock()
-		full := len(p.exits) >= p.config.PoolSize
+		closed := p.closedLocked()
+		members := p.membersLocked()
+		need := p.desired - members
 		p.mu.Unlock()
-		if full {
-			// Nothing removes an exit, so reaching pool_size is terminal for the
-			// fill path; keep the loop cheap and re-check in case that changes.
+		if closed {
+			return
+		}
+		if need <= 0 {
+			// Membership is satisfied; wait for a desired change (add/remove).
 			attempt = 0
 			delay = p.fillRetryInitial
 			select {
 			case <-p.stopped:
 				return
-			case <-time.After(p.fillRetryMax):
+			case <-p.wake:
 			}
 			continue
 		}
 
+		p.mu.Lock()
+		accepting := !p.closedLocked()
+		if accepting {
+			p.starting++
+		}
+		p.mu.Unlock()
+		if !accepting {
+			return
+		}
 		exit, err := p.buildExit(context.Background())
+		p.mu.Lock()
+		p.starting--
+		accept := err == nil && !p.closedLocked() && p.membersLocked() < p.desired
+		if accept {
+			p.exits = append(p.exits, exit)
+			p.recountLocked()
+		}
+		p.mu.Unlock()
 		if err == nil {
-			p.addExit(exit)
 			attempt = 0
 			delay = p.fillRetryInitial
+			if accept {
+				log.Printf("WARP exit %s ready at %s", exit.ID, exit.IPv6)
+			} else if exit.Tunnel() != nil {
+				// Membership shrank while enrolling: never leak the tunnel.
+				exit.Tunnel().Close()
+			}
 			continue
 		}
 
@@ -280,35 +323,38 @@ func (p *Pool) fill() {
 		select {
 		case <-p.stopped:
 			return
+		case <-p.wake:
+			attempt = 0
+			delay = p.fillRetryInitial
 		case <-time.After(delay):
-		}
-		delay *= 2
-		if delay > p.fillRetryMax {
-			delay = p.fillRetryMax
+			delay *= 2
+			if delay > p.fillRetryMax {
+				delay = p.fillRetryMax
+			}
 		}
 	}
 }
 
-// addExit appends one enrolled exit, refusing to exceed pool_size so a surplus
-// enrollment is closed instead of leaked. It also refuses once the pool is
-// closed: an enrollment that finishes after Close must be torn down here, or its
-// tunnel outlives the pool with nobody left to close it.
-func (p *Pool) addExit(exit *Exit) {
-	p.mu.Lock()
-	accept := !p.closedLocked() && len(p.exits) < p.config.PoolSize
-	if accept {
-		p.exits = append(p.exits, exit)
-		p.recountLocked()
-	}
-	p.mu.Unlock()
-
-	if !accept {
-		if exit.Tunnel() != nil {
-			exit.Tunnel().Close()
+// membersLocked counts exits that belong to the desired membership (removing
+// exits no longer count: their seat was given up). p.mu held.
+func (p *Pool) membersLocked() int {
+	n := 0
+	for _, e := range p.exits {
+		if !e.removing {
+			n++
 		}
-		return
 	}
-	log.Printf("WARP exit %s ready at %s", exit.ID, exit.IPv6)
+	return n
+}
+
+// signalWakeLocked wakes the reconciler if it is waiting for a membership
+// change. Buffered(1), so a burst of changes collapses into one re-check.
+// p.mu held.
+func (p *Pool) signalWakeLocked() {
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
 }
 
 // containsLocked reports whether exit is still one of the pool's exits. p.mu held.
@@ -431,6 +477,9 @@ func (p *Pool) recountLocked() {
 	healthy, cooling := 0, 0
 	for _, e := range p.exits {
 		switch {
+		case e.removing:
+			// Being taken out of the membership: unavailable for new work and
+			// not part of the serving capacity.
 		case !e.Cooldown.IsZero():
 			cooling++
 		case e.draining:
@@ -446,7 +495,7 @@ func (p *Pool) recountLocked() {
 
 // usableLocked reports whether an exit may serve a new request. p.mu held.
 func (p *Pool) usableLocked(e *Exit) bool {
-	return e != nil && !e.draining && e.Cooldown.IsZero() && e.Tunnel() != nil
+	return e != nil && !e.removing && !e.draining && e.Cooldown.IsZero() && e.Tunnel() != nil
 }
 
 // hasStandbyLocked reports whether some exit other than target stays usable, so a
@@ -671,6 +720,104 @@ func (p *Pool) waitDrained(target *Exit) bool {
 	}
 }
 
+// completeRemove finishes one remove op: with drain=true it waits for the exit's
+// live streams first (bounded by drainTimeout); with drain=false it cuts only
+// that exit's streams immediately. Either way it closes that tunnel, frees the
+// slot and drops the op so the reconciler can re-check the desired membership.
+func (p *Pool) completeRemove(target *Exit, drain bool) {
+	if drain {
+		if !p.waitDrained(target) {
+			return // pool closing: Close tears every tunnel down
+		}
+	}
+	p.retireExit(target)
+	p.mu.Lock()
+	delete(p.ops, target)
+	p.recountLocked()
+	p.signalWakeLocked()
+	p.mu.Unlock()
+	log.Printf("WARP exit removed: %s (drain=%v)", target.ID, drain)
+}
+
+// AddExits grows the desired membership by count. The new desired is persisted
+// BEFORE the pool mutates memory: a failed save answers state_write_failed and
+// leaves the pool untouched. The enrollment itself is async (the reconciler
+// does it); the new exit shows up in the status once enrolled.
+func (p *Pool) AddExits(count int) (requested, desired int, reason string) {
+	if count < 1 || count > MaxPoolSize {
+		return 0, 0, "invalid_count"
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	newDesired := p.desired + count
+	if newDesired > MaxPoolSize {
+		return 0, p.desired, "invalid_count"
+	}
+	if p.membership != nil {
+		if err := p.membership.Save(newDesired); err != nil {
+			log.Printf("WARP membership write failed: %v", err)
+			return 0, p.desired, "state_write_failed"
+		}
+	}
+	p.desired = newDesired
+	p.signalWakeLocked()
+	log.Printf("WARP membership add: requested=%d desired=%d", count, p.desired)
+	return count, p.desired, ""
+}
+
+// RemoveExit takes one exit out of the membership: it stops serving new work,
+// drains its live streams (or cuts them when drain=false), then retires the slot
+// and decreases desired. The new desired is persisted BEFORE the exit is marked
+// removing; a failed save leaves the pool unchanged.
+func (p *Pool) RemoveExit(id string, drain bool) (desired int, reason string) {
+	p.mu.Lock()
+	var target *Exit
+	for _, e := range p.exits {
+		if e.ID == id {
+			target = e
+			break
+		}
+	}
+	if target == nil {
+		p.mu.Unlock()
+		return p.desiredNow(), "unknown_exit"
+	}
+	if p.ops[target] != nil {
+		p.mu.Unlock()
+		return p.desiredNow(), "op_in_progress"
+	}
+	// Never remove down to zero, and never remove the last usable exit.
+	if p.desired <= 1 || (p.usableLocked(target) && !p.hasStandbyLocked(target)) {
+		p.mu.Unlock()
+		return p.desiredNow(), "no_standby"
+	}
+	newDesired := p.desired - 1
+	if p.membership != nil {
+		if err := p.membership.Save(newDesired); err != nil {
+			log.Printf("WARP membership write failed: %v", err)
+			p.mu.Unlock()
+			return p.desiredNow(), "state_write_failed"
+		}
+	}
+	p.desired = newDesired
+	target.removing = true
+	p.ops[target] = &exitOp{kind: opRemove, target: target}
+	p.recountLocked()
+	snapshot := p.desired
+	p.mu.Unlock()
+	log.Printf("WARP membership remove requested: %s (desired=%d drain=%v)", id, snapshot, drain)
+	go p.completeRemove(target, drain)
+	return snapshot, ""
+}
+
+// desiredNow reads the desired membership under the lock (rejections keep the
+// lock-free path out of AddExits/RemoveExit).
+func (p *Pool) desiredNow() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.desired
+}
+
 func (p *Pool) createExit(ctx context.Context) (*Exit, error) {
 	ctx, cancel := context.WithTimeout(ctx, registrationTimeout)
 	defer cancel()
@@ -720,9 +867,9 @@ func (p *Pool) RecycleAll() (started bool, status map[string]any) {
 	}
 	targets := make([]*Exit, 0, len(p.exits))
 	for _, e := range p.exits {
-		if e == nil || !e.Cooldown.IsZero() || p.ops[e] != nil {
-			// Already cooling down (its replacement is running) or already
-			// carrying an op: never duplicate work.
+		if e == nil || !e.Cooldown.IsZero() || e.removing || p.ops[e] != nil {
+			// Already cooling down (its replacement is running), being removed
+			// or already carrying an op: never duplicate work.
 			continue
 		}
 		targets = append(targets, e)
@@ -763,8 +910,11 @@ func (p *Pool) Status() map[string]any {
 //
 // Los valores son parte del contrato con el plano de control, que los mapea sin
 // traducir, y coinciden con los que siempre viajaron embebidos en /health.
+// Precedencia: removing > draining > cooldown > starting > in_use > healthy.
 func (e *Exit) stateLocked() string {
 	switch {
+	case e.removing:
+		return "removing"
 	// draining va primero: un swap en vuelo es el hecho dominante, y el consumidor
 	// infiere "swap en progreso" de este estado. Si el túnel de la exit drenante
 	// muere a mitad del swap, cooldown no debe taparlo.
@@ -794,6 +944,8 @@ func (p *Pool) statusLocked() map[string]any {
 
 	return map[string]any{
 		"pool_size":    p.config.PoolSize,
+		"desired":      p.desired,
+		"starting":     p.starting,
 		"recycling":    p.recyclingLocked(),
 		"active":       len(p.exits),
 		"healthy":      p.healthy,
