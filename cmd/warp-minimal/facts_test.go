@@ -33,6 +33,8 @@ func (f fakeFactsPool) SupportsStandby() bool { return true }
 
 func (f fakeFactsPool) VerifiesSwapCandidate() bool { return true }
 
+func (f fakeFactsPool) TracksExitHistory() bool { return true }
+
 func (f fakeFactsPool) Rekey(string) (bool, int, string) { return true, 1, "" }
 
 func (f fakeFactsPool) RekeyStatus() (string, int64) { return "idle", 0 }

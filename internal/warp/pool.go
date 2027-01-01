@@ -112,6 +112,18 @@ type swapRejection struct {
 	At     int64  `json:"at"`
 }
 
+// exitRotation is the last completed make-before-break swap, published as
+// top-level last_rotation in /health. retry_after is seconds until another
+// rotation is recommended (0 when nothing throttles it).
+type exitRotation struct {
+	IPBefore   string `json:"ip_before"`
+	IPAfter    string `json:"ip_after"`
+	RetryAfter int64  `json:"retry_after"`
+	At         int64  `json:"at"`
+	Exit       string `json:"exit"`
+	ExitBefore string `json:"exit_before"`
+}
+
 type Pool struct {
 	mu            sync.Mutex
 	config        PoolConfig
@@ -130,6 +142,7 @@ type Pool struct {
 	rekeyState    string // "" (idle) | rekeying | done | failed
 	rekeyAt       time.Time
 	lastRejected  *swapRejection
+	lastRotation  *exitRotation
 	stopped       chan struct{}
 	closeOnce     sync.Once
 	wake          chan struct{} // buffered(1): tells the reconciler the desired membership changed
@@ -813,6 +826,7 @@ func (p *Pool) swapMakeBeforeBreak(target *Exit) {
 				return
 			}
 			p.retireExit(target)
+			p.recordRotation(target, reserve, oldIP, ip)
 			return
 		}
 		reason := rejectionVerifyFailed
@@ -862,7 +876,28 @@ func (p *Pool) swapMakeBeforeBreak(target *Exit) {
 		return
 	}
 	p.retireExit(target)
+	p.recordRotation(target, replacement, oldIP, ip)
 }
+
+// recordRotation publishes the last completed rotation (S5) as top-level
+// last_rotation in /health.
+func (p *Pool) recordRotation(before, after *Exit, ipBefore, ipAfter string) {
+	p.mu.Lock()
+	p.lastRotation = &exitRotation{
+		IPBefore:   ipBefore,
+		IPAfter:    ipAfter,
+		RetryAfter: 0,
+		At:         time.Now().Unix(),
+		Exit:       after.ID,
+		ExitBefore: before.ID,
+	}
+	p.mu.Unlock()
+}
+
+// TracksExitHistory reports that this pool publishes last_rotation in /health.
+// The WireGuard pool does not implement it, so capabilities.exits_history is
+// declared for MASQUE only.
+func (p *Pool) TracksExitHistory() bool { return true }
 
 // Rejection reasons published in /health last_rejected. They are connection
 // health verdicts only; the proxy knows nothing about quota.
@@ -1386,6 +1421,16 @@ func (p *Pool) statusLocked() map[string]any {
 			"ip":     p.lastRejected.IP,
 			"reason": p.lastRejected.Reason,
 			"at":     p.lastRejected.At,
+		}
+	}
+	if p.lastRotation != nil {
+		out["last_rotation"] = map[string]any{
+			"ip_before":   p.lastRotation.IPBefore,
+			"ip_after":    p.lastRotation.IPAfter,
+			"retry_after": p.lastRotation.RetryAfter,
+			"at":          p.lastRotation.At,
+			"exit":        p.lastRotation.Exit,
+			"exit_before": p.lastRotation.ExitBefore,
 		}
 	}
 	return out
