@@ -298,6 +298,7 @@ func (p *Pool) Fail(exit *Exit, reason string) {
 	}
 	exit.streams = 0
 	exit.Cooldown = time.Now().Add(cooldownDuration)
+	exit.errorClass, exit.retryAfterSeconds = ClassifyFailureReason(reason)
 
 	// A dead standby reserve is dropped from the reserve set, never replaced as
 	// a member: the reconciler enrolls a fresh reserve instead.
@@ -548,6 +549,15 @@ func (p *Pool) replaceExit(failed *Exit) {
 			return
 		}
 
+		// The failed exit is still visible in /exits (state cooldown) while its
+		// replacement cannot enroll: publish why the registration failed on it.
+		class, retry := ClassifyRegistrationError(err)
+		p.mu.Lock()
+		if p.containsLocked(failed) {
+			failed.errorClass = class
+			failed.retryAfterSeconds = retry
+		}
+		p.mu.Unlock()
 		if attempt == p.replaceAttempts {
 			log.Printf("WARP pool replacement permanently failed for %s after %d attempts: %v", failed.ID, attempt, err)
 			p.releaseSlot(failed)
