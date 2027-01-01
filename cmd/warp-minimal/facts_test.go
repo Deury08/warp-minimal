@@ -33,6 +33,10 @@ func (f fakeFactsPool) SupportsStandby() bool { return true }
 
 func (f fakeFactsPool) VerifiesSwapCandidate() bool { return true }
 
+func (f fakeFactsPool) Rekey(string) (bool, int, string) { return true, 1, "" }
+
+func (f fakeFactsPool) RekeyStatus() (string, int64) { return "idle", 0 }
+
 func (f fakeFactsPool) ExitFact(_ context.Context, id string) (warp.ExitFact, bool) {
 	for _, fact := range f.facts {
 		if fact.ID == id {

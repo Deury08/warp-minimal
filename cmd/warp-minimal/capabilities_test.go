@@ -68,6 +68,15 @@ func TestHealthDeclaresExitControlWithoutBreakingExits(t *testing.T) {
 	if ctrl["swap_verified"] != true {
 		t.Fatalf("exit_control.swap_verified = %v, want exact boolean true", ctrl["swap_verified"])
 	}
+	if ctrl["rekey"] != true {
+		t.Fatalf("exit_control.rekey = %v, want exact boolean true", ctrl["rekey"])
+	}
+	if ctrl["rekey_state"] != "idle" {
+		t.Fatalf("exit_control.rekey_state = %v, want idle before any rekey", ctrl["rekey_state"])
+	}
+	if _, present := ctrl["rekey_at"]; !present {
+		t.Fatalf("exit_control.rekey_at missing: %s", rec.Body.String())
+	}
 }
 
 // TestHealthOmitsCapabilityWithoutFacts covers the other half of the contract:
