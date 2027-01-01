@@ -230,7 +230,7 @@ The file is an **override**, not a requirement:
 ./warp-minimal -print-config        # effective config as JSON (defaults, or defaults + file)
 ./warp-minimal -config my.json      # override from a file
 ./warp-minimal -dns 1.1.1.1:53      # every outbound lookup goes to this DNS server
-./warp-minimal -version             # warp-minimal v0.5.1 (<short commit>)
+./warp-minimal -version             # warp-minimal v0.6.0 (<short commit>)
 ```
 
 Copy [`config.example.json`](config.example.json) as a starting point. The startup
@@ -661,12 +661,14 @@ protocol notes of [`Diniboy1123/usque`](https://github.com/Diniboy1123/usque)
 
 ## Changelog
 
-### Unreleased
+### v0.6.0 (2027-01-01)
 - **Device-key rotation (`POST /rekey`, `capabilities.exit_control.rekey === true`)**: body `{"exit":"<id>"}` PATCHes a fresh key over the exit's existing Cloudflare registration (no new enrollment) and swaps in a new tunnel for the same device, so the exit id and egress IP do not change. `202 {"rekeying":true,"exit":"<id>","desired":<n>}`; a duplicate in flight answers 202 without duplicating work; an unknown exit answers plain-text `404`; never `407`. `/exits` and `/exit/<id>` add `rekeying: true` while the rotation owns the exit, and `/health` adds `exit_control.rekey_state` (`idle|rekeying|done|failed`) with `rekey_at` (epoch seconds)
 - **Verified swap (`capabilities.exit_control.swap_verified === true`)**: the default make-before-break swap verifies the replacement's egress through its own tunnel (fresh trace, cache cleared) before retiring the old exit. A candidate is rejected when its egress IP equals the replaced exit's (`same_ip`) or when the verification trace fails (`verify_failed`); the old exit keeps serving. `/health` adds top-level `last_rejected: {exit, ip, reason, at}`, exit facts add `enrolled_at` (epoch seconds), and the replacement's `observed_at` is posterior to the rotation request
+- **Anycast tunnel profile**: WireGuard keepalive moved from 25 s to 15 s and both stacks pin MTU 1280, matching the anycast endpoint model; endpoint hosts and ports are unchanged and no dead-peer probe was added
 
 - **Registration failure classes (`error_class` + `retry_after_seconds`)**: `/exits` and `/exit/<id>` classify why a non-healthy exit is failing into `"" | rate_limited | parse_1015 | local_tls | local_proxy | network | unknown` (`""` while healthy) and publish `retry_after_seconds` only for `rate_limited` or `parse_1015`, and only when Cloudflare sent a numeric `Retry-After` (the field is omitted, never `null`, otherwise). `local_tls`/`local_proxy`/`network` cover control-plane TLS, local proxy/bind/socket and transport failures; a failed replacement enrollment classifies the cooldown exit waiting for it, and a candidate that never entered the pool does not appear. A client-side destination resolution error (DNS, loopback, unspecified, client request) is a target error and never marks an exit failed nor sets `error_class`; `/rekey` never answers `407`
 - **Rotation history (`capabilities.exits_history === true`)**: a completed verified rotation (swap, recycle, or a rekey of the same exit with `ip_before == ip_after`) publishes top-level `last_rotation: {ip_before, ip_after, retry_after, at, exit, exit_before}` in `/health`; `ip_before`/`ip_after` are `null` when the trace could not observe them, `retry_after` is `null` unless that rotation was rate limited by `rate_limited`/`parse_1015`, and `exit_before` is omitted when the exit id did not change; a rejected or failed swap never overwrites the last verified rotation
+- `-version` reports `v0.6.0 (<short commit>)`
 
 ### v0.4.0 (2026-11-14)
 - **`GET /exits` and `GET /exit/<id>`: the HTTP surface now publishes per-exit facts as JSON**, not only the `"<id> (<state>, served=N, streams=N)"` strings embedded in `/health`. Each fact carries `state`, `served`, `streams`, `created_at`, `cooldown_until`, `in_use_since`, the observed egress `ip`/`family`/`observed_at`, and the last `trace`. Timestamps are epoch SECONDS where `0` means "not applicable"; `ip`, `family` and `observed_at` are omitted when unknown; `/exit/<id>` answers `404` for an unknown id and `405` for a non-`GET`; a stack without the capability answers `404`, never `500`
