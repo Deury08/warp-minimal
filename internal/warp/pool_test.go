@@ -853,3 +853,80 @@ func TestSwapVerifiedAcceptsFreshEgress(t *testing.T) {
 		t.Fatalf("last_rejected present after a clean swap: %v", p.Status())
 	}
 }
+
+// TestFailPublishesRuntimeErrorClass pins S3 for the runtime failure path: the
+// last failure reason of a cooldown exit is classified into error_class, with
+// retry_after_seconds only for rate_limited / parse_1015.
+func TestFailPublishesRuntimeErrorClass(t *testing.T) {
+	var n atomic.Int64
+	p := newPoolWith(PoolConfig{PoolSize: 2}, poolOptions{
+		verifyEgress: verifyByID,
+		factory: func(context.Context) (*Exit, error) {
+			return fakeExit(fmt.Sprintf("warp-fail-%d", n.Add(1))), nil
+		},
+		fillRetryInitial: time.Millisecond,
+		fillRetryMax:     2 * time.Millisecond,
+		replaceAttempts:  1,
+		replaceInitial:   time.Millisecond,
+		replaceMax:       2 * time.Millisecond,
+	})
+	t.Cleanup(p.Close)
+	waitActive(t, p, 2)
+
+	limited, plain := exitAt(p, 0), exitAt(p, 1)
+	p.Fail(limited, "connect-ip dial: status 429: slow down")
+	p.Fail(plain, "hijacking not supported")
+
+	check := func(e *Exit, wantClass string, wantRetry int64) {
+		t.Helper()
+		p.mu.Lock()
+		f := e.factLocked()
+		p.mu.Unlock()
+		if f.ErrorClass != wantClass || f.RetryAfterSeconds != wantRetry {
+			t.Fatalf("exit %s fact = {%q, %d}, want {%q, %d}", e.ID, f.ErrorClass, f.RetryAfterSeconds, wantClass, wantRetry)
+		}
+	}
+	check(limited, ErrorClassRateLimited, 900)
+	check(plain, ErrorClassUnknown, 0)
+}
+
+// TestReplacementRegistrationFailureClassifiesCooldownExit pins S3 for the
+// enrollment path: when a cooldown exit's replacement cannot register, the
+// failing exit in /exits (state cooldown) carries the class and retry window.
+func TestReplacementRegistrationFailureClassifiesCooldownExit(t *testing.T) {
+	var n atomic.Int64
+	p := newPoolWith(PoolConfig{PoolSize: 1}, poolOptions{
+		verifyEgress: verifyByID,
+		factory: func(context.Context) (*Exit, error) {
+			if n.Add(1) == 1 {
+				return fakeExit("warp-first"), nil
+			}
+			return nil, fmt.Errorf("registration failed: %w", statusError(429, "slow down", ""))
+		},
+		fillRetryInitial: time.Millisecond,
+		fillRetryMax:     2 * time.Millisecond,
+		replaceAttempts:  1,
+		replaceInitial:   time.Millisecond,
+		replaceMax:       2 * time.Millisecond,
+	})
+	t.Cleanup(p.Close)
+	waitActive(t, p, 1)
+	target := exitAt(p, 0)
+
+	p.Fail(target, "tunnel read error: unexpected EOF")
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		p.mu.Lock()
+		f := target.factLocked()
+		p.mu.Unlock()
+		if f.ErrorClass == ErrorClassRateLimited && f.RetryAfterSeconds == 900 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	p.mu.Lock()
+	f := target.factLocked()
+	p.mu.Unlock()
+	t.Fatalf("cooldown exit fact = {%q, %d}, want the replacement registration class {rate_limited, 900}", f.ErrorClass, f.RetryAfterSeconds)
+}

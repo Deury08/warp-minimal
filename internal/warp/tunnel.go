@@ -297,6 +297,12 @@ func (t *Tunnel) DialContext(ctx context.Context, network, addr string) (net.Con
 	if t.defaultIPv6 && ap.Addr().Is4() {
 		return nil, &TargetError{Err: fmt.Errorf("resolve %s: IPv4 address rejected in ipv6-only stack", addr)}
 	}
+	// A loopback or unspecified destination is a client-side target (localhost,
+	// 127.0.0.0/8, ::1, 0.0.0.0): the tunnel can never reach it and the failure
+	// is not evidence about the exit's health.
+	if ap.Addr().IsLoopback() || ap.Addr().IsUnspecified() {
+		return nil, &TargetError{Err: fmt.Errorf("resolve %s: loopback or unspecified destination rejected", addr)}
+	}
 	fa := tcpip.FullAddress{
 		Addr: tcpipAddrFromNetIP(ap.Addr()),
 		Port: uint16(ap.Port()),

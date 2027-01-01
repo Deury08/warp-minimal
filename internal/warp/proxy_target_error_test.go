@@ -107,3 +107,26 @@ func TestConnectTunnelErrorStillBlamesTheExit(t *testing.T) {
 		t.Fatalf("exit blamed %d time(s), want exactly 1: a real tunnel failure must still count", len(pool.failed))
 	}
 }
+
+// TestLoopbackTargetDoesNotBlameTheExit: a loopback destination (::1 here, which
+// passes the IPv6-only stack filter and would otherwise fail inside netstack)
+// is a client-side resolution error, never evidence about the exit.
+func TestLoopbackTargetDoesNotBlameTheExit(t *testing.T) {
+	tun := &Tunnel{defaultIPv6: true}
+	exit := &stubEgress{id: "warp-1270a0000003", dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return tun.DialContext(ctx, network, addr)
+	}}
+	pool := &recordingPool{exit: exit}
+	req := httptest.NewRequest(http.MethodConnect, "http://[::1]:443/", nil)
+	req.Host = "[::1]:443"
+	rec := httptest.NewRecorder()
+
+	handleConnect(rec, req, pool, pool)
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadGateway)
+	}
+	if len(pool.failed) != 0 {
+		t.Fatalf("exit was blamed %d time(s) for a loopback destination: %v", len(pool.failed), pool.failed)
+	}
+}
