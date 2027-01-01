@@ -119,7 +119,7 @@ func RegisterDevice(ctx context.Context, resolver *net.Resolver) (WireGuardConfi
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return WireGuardConfig{}, fmt.Errorf("registration failed: status %d: %s", resp.StatusCode, string(respBody))
+		return WireGuardConfig{}, fmt.Errorf("registration failed: %w", controlPlaneStatus(resp, respBody))
 	}
 
 	if os.Getenv("WARP_DEBUG_REG") != "" {
@@ -253,7 +253,7 @@ func EnrollAndAddresses(ctx context.Context, deviceID, token string, pubDER []by
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return "", "", "", "", fmt.Errorf("enrollment failed: status %d: %s", resp.StatusCode, string(body))
+		return "", "", "", "", fmt.Errorf("enrollment failed: %w", controlPlaneStatus(resp, body))
 	}
 
 	var enrollEnrollResponse enrollResponse

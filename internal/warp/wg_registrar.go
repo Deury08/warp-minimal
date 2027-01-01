@@ -20,7 +20,7 @@ const (
 	// wgRegistrationURL es el endpoint de registro anónimo de Cloudflare WARP.
 	wgRegistrationURL = "https://api.cloudflareclient.com/v0a2158/reg"
 	// wgUserAgent imita al cliente oficial de WARP para Android.
-	wgUserAgent = "WARP for Android"
+	wgUserAgent       = "WARP for Android"
 	wgCFClientVersion = "a-6.35-4471"
 	// wgDefaultPeerPublic es la clave pública por defecto del peer WireGuard de Cloudflare.
 	wgDefaultPeerPublic = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
@@ -67,7 +67,7 @@ type wgRegistrationResponse struct {
 
 // wgPatchRequest es el payload de PATCH /reg/<id> (habilitar WARP / cambiar túnel).
 type wgPatchRequest struct {
-	WarpEnabled *bool  `json:"warp_enabled,omitempty"`
+	WarpEnabled *bool   `json:"warp_enabled,omitempty"`
 	TunnelType  *string `json:"tunnel_type,omitempty"`
 }
 
@@ -129,7 +129,7 @@ func (r *WGRegistrar) RegisterDevice(ctx context.Context) (WireGuardConfig, erro
 
 	if regResp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(regResp.Body)
-		return WireGuardConfig{}, fmt.Errorf("registration failed: status %d: %s", regResp.StatusCode, string(b))
+		return WireGuardConfig{}, fmt.Errorf("registration failed: %w", controlPlaneStatus(regResp, b))
 	}
 
 	var parsed wgRegistrationResponse
@@ -193,7 +193,7 @@ func (r *WGRegistrar) wgEnableWarp(ctx context.Context, deviceID, token string) 
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("enable warp failed: status %d: %s", resp.StatusCode, string(b))
+		return fmt.Errorf("enable warp failed: %w", controlPlaneStatus(resp, b))
 	}
 	return nil
 }
@@ -216,7 +216,7 @@ func (r *WGRegistrar) wgFetchConfig(ctx context.Context, deviceID, token string)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(resp.Body)
-		return WireGuardConfig{}, fmt.Errorf("get config failed: status %d: %s", resp.StatusCode, string(b))
+		return WireGuardConfig{}, fmt.Errorf("get config failed: %w", controlPlaneStatus(resp, b))
 	}
 
 	var parsed wgRegistrationResponse
