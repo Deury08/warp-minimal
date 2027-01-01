@@ -53,7 +53,8 @@ const (
 	// Outbound packet queue between netstack and the WireGuard device.
 	outboundQLen = 256
 	// WireGuard persistent keepalive keeps the Cloudflare NAT mapping alive.
-	keepAliveInterval = 25
+	// 15s matches the anycast/keepalive model (LarpCode WARP_KEEPALIVE_SECS).
+	keepAliveInterval = 15
 )
 
 // Tunnel is a userspace WARP exit: a wireguard-go device fed by a gVisor
@@ -234,14 +235,21 @@ func configureWGDevice(dev *wgdev.Device, cfg WireGuardConfig) error {
 	if err != nil {
 		return fmt.Errorf("peer public key: %w", err)
 	}
-	ipc := fmt.Sprintf(
-		"private_key=%s\npublic_key=%s\nendpoint=%s\nallowed_ip=0.0.0.0/0\nallowed_ip=::/0\npersistent_keepalive_interval=%d\n",
-		priv, peer, cfg.Endpoint, keepAliveInterval,
-	)
-	if err := dev.IpcSet(ipc); err != nil {
+	if err := dev.IpcSet(wgIPCConfig(priv, peer, cfg.Endpoint)); err != nil {
 		return err
 	}
 	return dev.Up()
+}
+
+// wgIPCConfig renders the wireguard-go IPC configuration for one tunnel: the
+// conservative MTU (enforced by the netstack device) and a 15s persistent
+// keepalive so the tunnel survives NAT timeouts. There is no CheckAlive:
+// readiness is proven by a real trace, never by ICMP pings.
+func wgIPCConfig(priv, peer, endpoint string) string {
+	return fmt.Sprintf(
+		"private_key=%s\npublic_key=%s\nendpoint=%s\nallowed_ip=0.0.0.0/0\nallowed_ip=::/0\npersistent_keepalive_interval=%d\n",
+		priv, peer, endpoint, keepAliveInterval,
+	)
 }
 
 // tcpipAddrFromString parses "1.2.3.4" or "2606:..." into a tcpip.Address.
