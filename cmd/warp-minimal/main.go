@@ -368,6 +368,14 @@ func healthHandler(pool WGPoolStatuser, stackLabel string) http.HandlerFunc {
 		if sc, ok := pool.(interface{ SupportsStandby() bool }); ok && sc.SupportsStandby() {
 			ctrl["standby"] = true
 		}
+		if _, ok := pool.(rekeyable); ok {
+			ctrl["rekey"] = true
+			if rs, ok := pool.(rekeyStatuser); ok {
+				state, at := rs.RekeyStatus()
+				ctrl["rekey_state"] = state
+				ctrl["rekey_at"] = at
+			}
+		}
 		if len(ctrl) > 0 {
 			caps["exit_control"] = ctrl
 		}
@@ -479,6 +487,70 @@ func swapHandler(pool appPool) http.HandlerFunc {
 	}
 }
 
+// rekeyable es la capacidad opcional de rotar la clave de dispositivo de una
+// exit sobre su registro Cloudflare existente (PATCH /reg/<id>), sin enrollment
+// nuevo: conserva el exit id y la IP de egreso. Sólo *warp.Pool la expone.
+type rekeyable interface {
+	Rekey(id string) (started bool, desired int, reason string)
+}
+
+// rekeyStatuser publica el estado del último rekey para capabilities.exit_control.
+type rekeyStatuser interface {
+	RekeyStatus() (state string, at int64)
+}
+
+// rekeyHandler rota la clave de dispositivo de UNA exit sin enrollment nuevo.
+// 202 {"rekeying":true,"exit":"<id>","desired":<n>} tanto para el pedido que
+// arranca la operación como para un duplicado in-flight (sin duplicar trabajo).
+// Exit desconocido: 404 en texto plano, igual que /exit/<id>. Nunca 407: la ruta
+// se rutea en el mux antes del proxy catch-all y no exige Proxy-Authorization.
+func rekeyHandler(pool appPool) http.HandlerFunc {
+	rk, ok := pool.(rekeyable)
+	if !ok {
+		return func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "rekey is not supported by this stack", http.StatusNotImplemented)
+		}
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed; use POST", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			Exit string `json:"exit"`
+		}
+		if r.Body != nil {
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_body"})
+				return
+			}
+		}
+		if strings.TrimSpace(req.Exit) == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "missing_exit"})
+			return
+		}
+		started, desired, reason := rk.Rekey(req.Exit)
+		switch reason {
+		case "":
+		case "unknown_exit":
+			http.NotFound(w, r)
+			return
+		case "op_in_progress", "no_standby":
+			writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": reason})
+			return
+		default:
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": reason})
+			return
+		}
+		log.Printf("rekey requested: exit=%s started=%v desired=%d", req.Exit, started, desired)
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"rekeying": true,
+			"exit":     req.Exit,
+			"desired":  desired,
+		})
+	}
+}
+
 // WGPoolStatuser es la interfaz que expone wgPool: Status y RecycleAll.
 // *warp.Pool la satisface también (Status + RecycleAll).
 type WGPoolStatuser interface {
@@ -501,6 +573,7 @@ func newHandler(cfg Config, pool appPool, proxy http.HandlerFunc, stackLabel str
 	mux.HandleFunc(cfg.HealthPath, healthHandler(pool, stackLabel))
 	mux.HandleFunc("/recycle", recycleHandler(pool))
 	mux.HandleFunc("/swap", swapHandler(pool))
+	mux.HandleFunc("/rekey", rekeyHandler(pool))
 	mux.HandleFunc("/exits", exitsHandler(pool))
 	mux.HandleFunc("/exit/", exitHandler(pool))
 	// El proxy queda como catch-all INTACTO. Se evaluó devolver 404 a pedidos en
