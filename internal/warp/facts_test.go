@@ -457,7 +457,15 @@ func TestFactLockedPublishesErrorClass(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	if !strings.Contains(string(body), `"retry_after_seconds":900`) {
-		t.Fatalf("rate_limited fact JSON lacks the default retry window: %s", body)
+	if strings.Contains(string(body), "retry_after_seconds") {
+		t.Fatalf("rate_limited fact JSON carries retry_after_seconds without a numeric window: %s", body)
+	}
+	limited.retryAfterSeconds = 30
+	body, err = json.Marshal(limited.factLocked())
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(body), `"retry_after_seconds":30`) {
+		t.Fatalf("rate_limited fact JSON lacks the Retry-After window: %s", body)
 	}
 }

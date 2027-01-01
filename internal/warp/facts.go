@@ -284,14 +284,11 @@ func (e *Exit) factLocked() ExitFact {
 		if class == "" {
 			class = ErrorClassUnknown
 		}
+		// retry_after_seconds only accompanies rate_limited / parse_1015 and
+		// only when Cloudflare gave a numeric window; never guessed.
 		if class == ErrorClassRateLimited || class == ErrorClassParse1015 {
-			retry = e.retryAfterSeconds
-			if retry <= 0 {
-				if class == ErrorClassRateLimited {
-					retry = rateLimitedRetryAfterSeconds
-				} else {
-					retry = parse1015RetryAfterSeconds
-				}
+			if e.retryAfterSeconds > 0 {
+				retry = e.retryAfterSeconds
 			}
 		}
 	}

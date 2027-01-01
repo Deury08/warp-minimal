@@ -886,7 +886,7 @@ func TestFailPublishesRuntimeErrorClass(t *testing.T) {
 			t.Fatalf("exit %s fact = {%q, %d}, want {%q, %d}", e.ID, f.ErrorClass, f.RetryAfterSeconds, wantClass, wantRetry)
 		}
 	}
-	check(limited, ErrorClassRateLimited, 900)
+	check(limited, ErrorClassRateLimited, 0)
 	check(plain, ErrorClassUnknown, 0)
 }
 
@@ -901,7 +901,7 @@ func TestReplacementRegistrationFailureClassifiesCooldownExit(t *testing.T) {
 			if n.Add(1) == 1 {
 				return fakeExit("warp-first"), nil
 			}
-			return nil, fmt.Errorf("registration failed: %w", statusError(429, "slow down", ""))
+			return nil, fmt.Errorf("registration failed: %w", statusError(429, "slow down", "120"))
 		},
 		fillRetryInitial: time.Millisecond,
 		fillRetryMax:     2 * time.Millisecond,
@@ -920,7 +920,7 @@ func TestReplacementRegistrationFailureClassifiesCooldownExit(t *testing.T) {
 		p.mu.Lock()
 		f := target.factLocked()
 		p.mu.Unlock()
-		if f.ErrorClass == ErrorClassRateLimited && f.RetryAfterSeconds == 900 {
+		if f.ErrorClass == ErrorClassRateLimited && f.RetryAfterSeconds == 120 {
 			return
 		}
 		time.Sleep(time.Millisecond)
@@ -928,7 +928,7 @@ func TestReplacementRegistrationFailureClassifiesCooldownExit(t *testing.T) {
 	p.mu.Lock()
 	f := target.factLocked()
 	p.mu.Unlock()
-	t.Fatalf("cooldown exit fact = {%q, %d}, want the replacement registration class {rate_limited, 900}", f.ErrorClass, f.RetryAfterSeconds)
+	t.Fatalf("cooldown exit fact = {%q, %d}, want the replacement registration class {rate_limited, 120}", f.ErrorClass, f.RetryAfterSeconds)
 }
 
 // TestSwapRecordsLastRotation pins S5: a completed verified swap publishes the
@@ -981,10 +981,211 @@ func TestSwapRecordsLastRotation(t *testing.T) {
 	if rot["ip_after"] != "2001:db8::"+newID || rot["ip_after"] == rot["ip_before"] {
 		t.Fatalf("last_rotation.ip_after = %v, want a fresh IP for %s", rot["ip_after"], newID)
 	}
-	if retry, ok := rot["retry_after"].(int64); !ok || retry != 0 {
-		t.Fatalf("last_rotation.retry_after = %v, want 0", rot["retry_after"])
+	if retry, present := rot["retry_after"]; !present || retry != nil {
+		t.Fatalf("last_rotation.retry_after = %v (present=%v), want JSON null", retry, present)
 	}
 	if at, ok := rot["at"].(int64); !ok || at == 0 {
 		t.Fatalf("last_rotation.at = %v, want epoch seconds", rot["at"])
+	}
+}
+
+// TestSwapRecordsNullIPBefore pins S5's null contract: when the old exit's IP
+// cannot be observed by trace, ip_before is present with null instead of an
+// empty string or an omitted key.
+func TestSwapRecordsNullIPBefore(t *testing.T) {
+	var n atomic.Int64
+	p := newPoolWith(PoolConfig{PoolSize: 2}, poolOptions{
+		verifyEgress: func(_ context.Context, e *Exit) (string, error) {
+			if e.ID == "warp-null-1" {
+				return "", fmt.Errorf("trace unavailable")
+			}
+			return "2001:db8::fresh", nil
+		},
+		factory: func(context.Context) (*Exit, error) {
+			return fakeExit(fmt.Sprintf("warp-null-%d", n.Add(1))), nil
+		},
+		fillRetryInitial: time.Millisecond,
+		fillRetryMax:     2 * time.Millisecond,
+		replaceAttempts:  1,
+		replaceInitial:   time.Millisecond,
+		replaceMax:       2 * time.Millisecond,
+	})
+	t.Cleanup(p.Close)
+	waitActive(t, p, 2)
+	target := exitAt(p, 0)
+
+	if started, _, reason := p.Swap(target.ID, ""); !started || reason != "" {
+		t.Fatalf("Swap = started %v reason %q; want started", started, reason)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	var rot map[string]any
+	for time.Now().Before(deadline) {
+		if r, ok := p.Status()["last_rotation"].(map[string]any); ok {
+			rot = r
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if rot == nil {
+		t.Fatalf("last_rotation missing after a completed swap: %v", p.Status())
+	}
+	if ip, present := rot["ip_before"]; !present || ip != nil {
+		t.Fatalf("last_rotation.ip_before = %v (present=%v), want JSON null", ip, present)
+	}
+	if rot["ip_after"] != "2001:db8::fresh" {
+		t.Fatalf("last_rotation.ip_after = %v, want the fresh trace result", rot["ip_after"])
+	}
+}
+
+// TestRekeyRecordsLastRotation pins S5: a verified rekey counts as a rotation
+// with ip_before == ip_after on the same exit id, no exit_before and a null
+// retry_after (the rekey was not rate limited).
+func TestRekeyRecordsLastRotation(t *testing.T) {
+	newTunnel := countingTunnel(nil)
+	p := newPoolWith(PoolConfig{PoolSize: 1}, poolOptions{
+		verifyEgress: verifyByID,
+		factory: func(context.Context) (*Exit, error) {
+			e := &Exit{ID: "warp-rk-last"}
+			e.SetTunnel(countingTunnel(nil))
+			return e, nil
+		},
+		fillRetryInitial: time.Millisecond,
+		fillRetryMax:     2 * time.Millisecond,
+		rekeyTunnel: func(context.Context, *Exit) (*Tunnel, error) {
+			return newTunnel, nil
+		},
+	})
+	t.Cleanup(p.Close)
+	waitActive(t, p, 1)
+	target := exitAt(p, 0)
+
+	if ok, _, reason := p.Rekey(target.ID); !ok || reason != "" {
+		t.Fatalf("Rekey = (%v, %q), want accepted", ok, reason)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if s, _ := p.RekeyStatus(); s == "done" {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if s, _ := p.RekeyStatus(); s != "done" {
+		t.Fatalf("RekeyStatus = %q, want done", s)
+	}
+	rot, ok := p.Status()["last_rotation"].(map[string]any)
+	if !ok {
+		t.Fatalf("last_rotation missing after a done rekey: %v", p.Status())
+	}
+	wantIP := "2001:db8::" + target.ID
+	if rot["ip_before"] != wantIP || rot["ip_after"] != wantIP {
+		t.Fatalf("last_rotation IPs = (%v, %v), want (%s, %s)", rot["ip_before"], rot["ip_after"], wantIP, wantIP)
+	}
+	if rot["exit"] != target.ID {
+		t.Fatalf("last_rotation.exit = %v, want %s", rot["exit"], target.ID)
+	}
+	if eb, present := rot["exit_before"]; present {
+		t.Fatalf("last_rotation.exit_before = %v, want omitted when the exit did not change", eb)
+	}
+	if retry, present := rot["retry_after"]; !present || retry != nil {
+		t.Fatalf("last_rotation.retry_after = %v (present=%v), want JSON null", retry, present)
+	}
+}
+
+// TestRecycleRecordsLastRotation pins S5: recycle rotations go through the same
+// verified swap path and publish last_rotation.
+func TestRecycleRecordsLastRotation(t *testing.T) {
+	var n atomic.Int64
+	p := newPoolWith(PoolConfig{PoolSize: 2}, poolOptions{
+		verifyEgress: verifyByID,
+		factory: func(context.Context) (*Exit, error) {
+			return fakeExit(fmt.Sprintf("warp-fake-%d", n.Add(1))), nil
+		},
+		fillRetryInitial: time.Millisecond,
+		fillRetryMax:     2 * time.Millisecond,
+		replaceAttempts:  1,
+		replaceInitial:   time.Millisecond,
+		replaceMax:       2 * time.Millisecond,
+	})
+	t.Cleanup(p.Close)
+	waitActive(t, p, 2)
+
+	if started, _ := p.RecycleAll(); !started {
+		t.Fatal("RecycleAll did not start")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	var rot map[string]any
+	for time.Now().Before(deadline) {
+		if r, ok := p.Status()["last_rotation"].(map[string]any); ok {
+			rot = r
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if rot == nil {
+		t.Fatalf("last_rotation missing after recycle: %v", p.Status())
+	}
+	if rot["exit"] == "" || rot["exit_before"] == "" || rot["exit"] == rot["exit_before"] {
+		t.Fatalf("recycle last_rotation = %v, want a changed exit id", rot)
+	}
+}
+
+// TestFailedSwapKeepsLastRotation pins S5: a rejected swap never overwrites the
+// last verified rotation record.
+func TestFailedSwapKeepsLastRotation(t *testing.T) {
+	var n atomic.Int64
+	var reject atomic.Bool
+	p := newPoolWith(PoolConfig{PoolSize: 2}, poolOptions{
+		verifyEgress: func(_ context.Context, e *Exit) (string, error) {
+			if reject.Load() {
+				return "2001:db8::same", nil
+			}
+			return "2001:db8::" + e.ID, nil
+		},
+		factory: func(context.Context) (*Exit, error) {
+			return fakeExit(fmt.Sprintf("warp-keep-%d", n.Add(1))), nil
+		},
+		fillRetryInitial: time.Millisecond,
+		fillRetryMax:     2 * time.Millisecond,
+		replaceAttempts:  1,
+		replaceInitial:   time.Millisecond,
+		replaceMax:       2 * time.Millisecond,
+	})
+	t.Cleanup(p.Close)
+	waitActive(t, p, 2)
+
+	if started, _, reason := p.Swap(exitAt(p, 0).ID, ""); !started || reason != "" {
+		t.Fatalf("first Swap = started %v reason %q; want started", started, reason)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	var first map[string]any
+	for time.Now().Before(deadline) {
+		if r, ok := p.Status()["last_rotation"].(map[string]any); ok {
+			first = r
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if first == nil {
+		t.Fatalf("last_rotation missing after the verified swap: %v", p.Status())
+	}
+
+	reject.Store(true)
+	target := exitAt(p, 0)
+	if started, _, reason := p.Swap(target.ID, ""); !started || reason != "" {
+		t.Fatalf("second Swap = started %v reason %q; want started", started, reason)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := p.Status()["last_rejected"]; ok {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if _, ok := p.Status()["last_rejected"]; !ok {
+		t.Fatalf("second swap did not reject its candidate: %v", p.Status())
+	}
+	after, ok := p.Status()["last_rotation"].(map[string]any)
+	if !ok || after["at"] != first["at"] || after["exit"] != first["exit"] || after["ip_after"] != first["ip_after"] {
+		t.Fatalf("a rejected swap overwrote last_rotation: %v != %v", after, first)
 	}
 }

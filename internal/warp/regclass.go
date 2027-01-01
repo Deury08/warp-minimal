@@ -27,14 +27,6 @@ const (
 	ErrorClassUnknown     = "unknown"
 )
 
-// Default retry-after seconds published alongside rate_limited / parse_1015
-// when Cloudflare sends no Retry-After header: a 429 clears slowly (15 min), a
-// Cloudflare 1015 page clears faster (60 s).
-const (
-	rateLimitedRetryAfterSeconds = 900
-	parse1015RetryAfterSeconds   = 60
-)
-
 // controlPlaneStatusError preserves the HTTP status, body snippet and parsed
 // Retry-After of a failed control-plane call so the class survives
 // fmt.Errorf wrapping. Its Error string ("status N: body") keeps every existing
@@ -80,11 +72,13 @@ func parseRetryAfter(value string) int {
 	return 0
 }
 
-func retrySeconds(header, fallback int) int64 {
+// headerRetrySeconds keeps only a reliable numeric Retry-After header; with no
+// usable header the field is omitted rather than guessed.
+func headerRetrySeconds(header int) int64 {
 	if header > 0 {
 		return int64(header)
 	}
-	return int64(fallback)
+	return 0
 }
 
 // ClassifyRegistrationError maps a registration/enrollment failure to the
@@ -98,10 +92,10 @@ func ClassifyRegistrationError(err error) (class string, retryAfter int64) {
 	if errors.As(err, &statusErr) {
 		body := strings.ToLower(statusErr.Body)
 		if strings.Contains(body, "1015") {
-			return ErrorClassParse1015, retrySeconds(statusErr.RetryAfter, parse1015RetryAfterSeconds)
+			return ErrorClassParse1015, headerRetrySeconds(statusErr.RetryAfter)
 		}
 		if statusErr.Status == http.StatusTooManyRequests {
-			return ErrorClassRateLimited, retrySeconds(statusErr.RetryAfter, rateLimitedRetryAfterSeconds)
+			return ErrorClassRateLimited, headerRetrySeconds(statusErr.RetryAfter)
 		}
 		return ErrorClassUnknown, 0
 	}
@@ -110,7 +104,8 @@ func ClassifyRegistrationError(err error) (class string, retryAfter int64) {
 	var opErr *net.OpError
 	if (errors.As(err, &opErr) && strings.Contains(strings.ToLower(opErr.Op), "proxyconnect")) ||
 		strings.Contains(lowered, "proxyconnect") ||
-		strings.Contains(lowered, "proxy authentication") {
+		strings.Contains(lowered, "proxy authentication") ||
+		strings.Contains(lowered, "bind:") {
 		return ErrorClassLocalProxy, 0
 	}
 
@@ -142,13 +137,14 @@ func ClassifyFailureReason(reason string) (class string, retryAfter int64) {
 	lowered := strings.ToLower(reason)
 	switch {
 	case strings.Contains(lowered, "1015"):
-		return ErrorClassParse1015, parse1015RetryAfterSeconds
+		return ErrorClassParse1015, 0
 	case strings.Contains(lowered, "429"),
 		strings.Contains(lowered, "too many requests"),
 		strings.Contains(lowered, "rate limit"):
-		return ErrorClassRateLimited, rateLimitedRetryAfterSeconds
+		return ErrorClassRateLimited, 0
 	case strings.Contains(lowered, "proxyconnect"),
-		strings.Contains(lowered, "proxy authentication"):
+		strings.Contains(lowered, "proxy authentication"),
+		strings.Contains(lowered, "bind:"):
 		return ErrorClassLocalProxy, 0
 	case strings.Contains(lowered, "tls"),
 		strings.Contains(lowered, "x509"),
