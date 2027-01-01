@@ -3,6 +3,7 @@ package warp
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -409,5 +410,54 @@ func TestFactLockedPublishesEnrolledAt(t *testing.T) {
 	}
 	if f.CreatedAt != 1000 {
 		t.Fatalf("CreatedAt = %d, want 1000", f.CreatedAt)
+	}
+}
+
+// TestFactLockedPublishesErrorClass pins S3: error_class is "" while the exit
+// is healthy, non-empty for a cooldown exit, and retry_after_seconds appears
+// only for rate_limited / parse_1015.
+func TestFactLockedPublishesErrorClass(t *testing.T) {
+	healthy := &Exit{ID: "warp-healthy"}
+	if f := healthy.factLocked(); f.ErrorClass != "" || f.RetryAfterSeconds != 0 {
+		t.Fatalf("healthy exit fact = {%q, %d}, want {\"\", 0}", f.ErrorClass, f.RetryAfterSeconds)
+	}
+
+	cooling := &Exit{
+		ID:                "warp-1015",
+		Cooldown:          time.Now().Add(time.Minute),
+		errorClass:        ErrorClassParse1015,
+		retryAfterSeconds: 45,
+	}
+	if f := cooling.factLocked(); f.ErrorClass != ErrorClassParse1015 || f.RetryAfterSeconds != 45 {
+		t.Fatalf("1015 exit fact = {%q, %d}, want {parse_1015, 45}", f.ErrorClass, f.RetryAfterSeconds)
+	}
+
+	network := &Exit{ID: "warp-net", Cooldown: time.Now().Add(time.Minute), errorClass: ErrorClassNetwork}
+	if f := network.factLocked(); f.ErrorClass != ErrorClassNetwork || f.RetryAfterSeconds != 0 {
+		t.Fatalf("network exit fact = {%q, %d}, want {network, 0}", f.ErrorClass, f.RetryAfterSeconds)
+	}
+
+	unclassified := &Exit{ID: "warp-unknown", Cooldown: time.Now().Add(time.Minute)}
+	if f := unclassified.factLocked(); f.ErrorClass != ErrorClassUnknown || f.RetryAfterSeconds != 0 {
+		t.Fatalf("unclassified exit fact = {%q, %d}, want {unknown, 0}", f.ErrorClass, f.RetryAfterSeconds)
+	}
+
+	body, err := json.Marshal(network.factLocked())
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(body), `"error_class":"network"`) {
+		t.Fatalf("network fact JSON lacks error_class: %s", body)
+	}
+	if strings.Contains(string(body), "retry_after_seconds") {
+		t.Fatalf("network fact JSON carries retry_after_seconds: %s", body)
+	}
+	limited := &Exit{ID: "warp-429", Cooldown: time.Now().Add(time.Minute), errorClass: ErrorClassRateLimited}
+	body, err = json.Marshal(limited.factLocked())
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(body), `"retry_after_seconds":900`) {
+		t.Fatalf("rate_limited fact JSON lacks the default retry window: %s", body)
 	}
 }

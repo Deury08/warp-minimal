@@ -32,6 +32,13 @@ type Exit struct {
 	// rekeying marks an exit whose device-key rotation is in flight. Guarded by
 	// Pool.mu and published as rekeying:true in /exits.
 	rekeying bool
+	// errorClass and retryAfterSeconds classify why this exit is failing (the
+	// runtime failure that put it in cooldown, or the registration failure that
+	// kept its replacement from coming up). Only exposed while the exit is not
+	// healthy: /exits publishes error_class "" for a healthy exit. Guarded by
+	// Pool.mu.
+	errorClass        string
+	retryAfterSeconds int64
 	// deviceID and token are the Cloudflare registration this exit belongs to.
 	// Rekey PATCHes a new key over that SAME registration (no new enrollment,
 	// so the egress IP and the exit id do not change). Never published, never

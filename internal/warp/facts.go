@@ -98,13 +98,20 @@ type ExitFact struct {
 	EnrolledAt int64  `json:"enrolled_at,omitempty"`
 	// Rekeying is true only while a device-key rotation owns this exit; it is
 	// omitted otherwise so consumers see the key when it carries information.
-	Rekeying      bool       `json:"rekeying,omitempty"`
-	CooldownUntil int64      `json:"cooldown_until"`
-	InUseSince    int64      `json:"in_use_since"`
-	IP            string     `json:"ip,omitempty"`
-	Family        string     `json:"family,omitempty"`
-	ObservedAt    int64      `json:"observed_at,omitempty"`
-	Trace         *TraceFact `json:"trace,omitempty"`
+	Rekeying bool `json:"rekeying,omitempty"`
+	// ErrorClass classifies why a non-healthy exit is failing
+	// (rate_limited|parse_1015|local_tls|local_proxy|network|unknown) and is
+	// "" while the exit is healthy. RetryAfterSeconds accompanies only
+	// rate_limited and parse_1015. They describe connection/registration
+	// health, never quota or policy.
+	ErrorClass        string     `json:"error_class"`
+	RetryAfterSeconds int64      `json:"retry_after_seconds,omitempty"`
+	CooldownUntil     int64      `json:"cooldown_until"`
+	InUseSince        int64      `json:"in_use_since"`
+	IP                string     `json:"ip,omitempty"`
+	Family            string     `json:"family,omitempty"`
+	ObservedAt        int64      `json:"observed_at,omitempty"`
+	Trace             *TraceFact `json:"trace,omitempty"`
 }
 
 // epochSec convierte a epoch absoluto. Zero significa "no aplica", no 1970: el
@@ -270,16 +277,36 @@ func (e *Exit) observeEgressIP(ctx context.Context, dial func(context.Context, s
 // factLocked arma los hechos propios de la exit. Debe llamarse con Pool.mu
 // tomado: lee draining y streams, que están guardados por ese mutex.
 func (e *Exit) factLocked() ExitFact {
+	class := ""
+	var retry int64
+	if !e.Cooldown.IsZero() {
+		class = e.errorClass
+		if class == "" {
+			class = ErrorClassUnknown
+		}
+		if class == ErrorClassRateLimited || class == ErrorClassParse1015 {
+			retry = e.retryAfterSeconds
+			if retry <= 0 {
+				if class == ErrorClassRateLimited {
+					retry = rateLimitedRetryAfterSeconds
+				} else {
+					retry = parse1015RetryAfterSeconds
+				}
+			}
+		}
+	}
 	return ExitFact{
-		ID:            e.ID,
-		State:         e.stateLocked(),
-		Served:        e.servedCount(),
-		Streams:       e.streams,
-		CreatedAt:     epochSec(e.CreatedAt),
-		EnrolledAt:    epochSec(e.EnrolledAt),
-		Rekeying:      e.rekeying,
-		CooldownUntil: epochSec(e.Cooldown),
-		InUseSince:    epochSec(e.InUseSince),
+		ID:                e.ID,
+		State:             e.stateLocked(),
+		Served:            e.servedCount(),
+		Streams:           e.streams,
+		CreatedAt:         epochSec(e.CreatedAt),
+		EnrolledAt:        epochSec(e.EnrolledAt),
+		Rekeying:          e.rekeying,
+		ErrorClass:        class,
+		RetryAfterSeconds: retry,
+		CooldownUntil:     epochSec(e.Cooldown),
+		InUseSince:        epochSec(e.InUseSince),
 	}
 }
 
