@@ -72,6 +72,38 @@ type poolOptions struct {
 	replaceAttempts int
 	replaceInitial  time.Duration
 	replaceMax      time.Duration
+
+	// verifyEgress observes the real egress IP of an exit through its tunnel.
+	// nil uses the production trace (ObserveEgressIP with the cache cleared).
+	verifyEgress egressVerifier
+}
+
+// egressVerifier returns the egress IP an exit currently uses. Injected in
+// tests so the swap verification runs without a live netstack.
+type egressVerifier func(context.Context, *Exit) (string, error)
+
+// defaultEgressVerifier clears the trace cache and asks Cloudflare which IP the
+// exit's tunnel really uses. A failed or empty trace is a verification failure.
+func defaultEgressVerifier(ctx context.Context, e *Exit) (string, error) {
+	e.invalidateTraceCache()
+	ip, _, _, err := e.ObserveEgressIP(ctx)
+	if err != nil {
+		return ip, err
+	}
+	if ip == "" {
+		return "", ErrNoEgressIP
+	}
+	return ip, nil
+}
+
+// swapRejection is the last candidate a verified swap refused. /health
+// publishes it as last_rejected; the proxy knows connection health only, never
+// quota or any policy the control plane keeps on its side.
+type swapRejection struct {
+	Exit   string `json:"exit"`
+	IP     string `json:"ip"`
+	Reason string `json:"reason"`
+	At     int64  `json:"at"`
 }
 
 type Pool struct {
@@ -87,6 +119,8 @@ type Pool struct {
 	ops           map[*Exit]*exitOp // in-flight operation per exit; distinct exits run in parallel
 	retrying      map[*Exit]bool
 	membership    MembershipStore
+	verify        egressVerifier
+	lastRejected  *swapRejection
 	stopped       chan struct{}
 	closeOnce     sync.Once
 	wake          chan struct{} // buffered(1): tells the reconciler the desired membership changed
@@ -157,6 +191,11 @@ func newPoolWith(cfg PoolConfig, opt poolOptions) *Pool {
 		replaceAttempts:  opt.replaceAttempts,
 		replaceInitial:   opt.replaceInitial,
 		replaceMax:       opt.replaceMax,
+	}
+	if opt.verifyEgress != nil {
+		p.verify = opt.verifyEgress
+	} else {
+		p.verify = defaultEgressVerifier
 	}
 
 	// A single reconciler owns filling: two enrollments racing on the same
@@ -718,24 +757,50 @@ func (p *Pool) completeOp(target *Exit) {
 // capacity while the replacement registers, and a failed enrollment aborts the
 // swap without touching the old exit.
 func (p *Pool) swapMakeBeforeBreak(target *Exit) {
+	// The exit being replaced keeps its tunnel while it drains, so its current
+	// egress IP can be probed: a candidate that would come back on the same IP
+	// is not a rotation.
+	oldIP := p.probeEgress(target)
+
 	// With a hot reserve available, promotion is the replacement: it is already
 	// enrolled and healthy, so the swap finishes without an enrollment on the
-	// critical path and usable capacity never drops below desired.
+	// critical path. The reserve still has to prove its egress changed before
+	// the old exit is cut.
 	p.mu.Lock()
 	reserve := p.takeStandbyLocked()
-	if reserve != nil {
-		p.exits = append(p.exits, reserve)
-		p.recountLocked()
-		p.signalWakeLocked() // replenish the reserve in the background
-	}
 	p.mu.Unlock()
 	if reserve != nil {
-		log.Printf("WARP swap for %s: promoted standby %s; draining the old exit", target.ID, reserve.ID)
-		if !p.waitDrained(target) {
+		ip, err := p.verifyEgress(reserve)
+		if err == nil && (oldIP == "" || ip != oldIP) {
+			p.mu.Lock()
+			if p.closedLocked() {
+				p.mu.Unlock()
+				if reserve.Tunnel() != nil {
+					reserve.Tunnel().Close()
+				}
+				return
+			}
+			p.exits = append(p.exits, reserve)
+			p.recountLocked()
+			p.signalWakeLocked() // replenish the reserve in the background
+			p.mu.Unlock()
+			log.Printf("WARP swap for %s: promoted standby %s; draining the old exit", target.ID, reserve.ID)
+			if !p.waitDrained(target) {
+				return
+			}
+			p.retireExit(target)
 			return
 		}
-		p.retireExit(target)
-		return
+		reason := rejectionVerifyFailed
+		if err == nil {
+			reason = rejectionSameIP
+		}
+		p.rejectCandidate(target, reserve, ip, reason)
+		// The reserve was discarded: replenish the reserve set in the background.
+		p.mu.Lock()
+		p.recountLocked()
+		p.signalWakeLocked()
+		p.mu.Unlock()
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), registrationTimeout)
@@ -743,6 +808,16 @@ func (p *Pool) swapMakeBeforeBreak(target *Exit) {
 	cancel()
 	if err != nil {
 		p.abortSwap(target, err)
+		return
+	}
+
+	ip, verr := p.verifyEgress(replacement)
+	if verr != nil {
+		p.rejectCandidate(target, replacement, ip, rejectionVerifyFailed)
+		return
+	}
+	if oldIP != "" && ip == oldIP {
+		p.rejectCandidate(target, replacement, ip, rejectionSameIP)
 		return
 	}
 
@@ -757,13 +832,82 @@ func (p *Pool) swapMakeBeforeBreak(target *Exit) {
 	p.exits = append(p.exits, replacement)
 	p.recountLocked()
 	p.mu.Unlock()
-	log.Printf("WARP swap for %s: replacement %s ready; draining the old exit", target.ID, replacement.ID)
+	log.Printf("WARP swap for %s: replacement %s ready (egress verified); draining the old exit", target.ID, replacement.ID)
 
 	if !p.waitDrained(target) {
 		return
 	}
 	p.retireExit(target)
 }
+
+// Rejection reasons published in /health last_rejected. They are connection
+// health verdicts only; the proxy knows nothing about quota.
+const (
+	rejectionSameIP       = "same_ip"
+	rejectionVerifyFailed = "verify_failed"
+)
+
+// probeEgress returns the exit's current egress IP, or "" when it cannot be
+// determined. Best effort: an unknown old IP only skips the same_ip check.
+func (p *Pool) probeEgress(e *Exit) string {
+	ctx, cancel := context.WithTimeout(context.Background(), traceTimeout)
+	defer cancel()
+	ip, err := p.verify(ctx, e)
+	if err != nil {
+		return ""
+	}
+	return ip
+}
+
+// verifyEgress asks the verifier which IP the exit egresses from right now.
+func (p *Pool) verifyEgress(e *Exit) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), traceTimeout)
+	defer cancel()
+	ip, err := p.verify(ctx, e)
+	if err != nil {
+		return ip, err
+	}
+	if ip == "" {
+		return "", ErrNoEgressIP
+	}
+	return ip, nil
+}
+
+// rejectCandidate records the refusal, closes the candidate tunnel and puts the
+// target back into service. Only egress health is judged here (same_ip,
+// verify_failed); any quota or burned-address policy lives in the control plane.
+func (p *Pool) rejectCandidate(target, candidate *Exit, ip, reason string) {
+	p.mu.Lock()
+	p.lastRejected = &swapRejection{
+		Exit:   target.ID,
+		IP:     ip,
+		Reason: reason,
+		At:     time.Now().Unix(),
+	}
+	failed := !target.Cooldown.IsZero()
+	if !failed {
+		target.draining = false
+	}
+	p.recountLocked()
+	p.mu.Unlock()
+
+	candidateID := ""
+	if candidate != nil {
+		candidateID = candidate.ID
+		if candidate.Tunnel() != nil {
+			candidate.Tunnel().Close()
+		}
+	}
+	log.Printf("WARP swap for %s rejected candidate %s: %s (ip=%q)", target.ID, candidateID, reason, ip)
+	if failed {
+		go p.replaceExit(target)
+	}
+}
+
+// VerifiesSwapCandidate reports that this pool checks a swap candidate's egress
+// (same_ip / verify_failed) before retiring the exit it replaces. The WireGuard
+// pool does not implement it, so /health declares swap_verified for MASQUE only.
+func (p *Pool) VerifiesSwapCandidate() bool { return true }
 
 // abortSwap puts the target back into service when the replacement could not be
 // enrolled: its tunnel is intact, so the swap simply does not happen. If the
@@ -944,6 +1088,7 @@ func (p *Pool) createExit(ctx context.Context) (*Exit, error) {
 		Endpoint:   cfg.Endpoint,
 		IPv6:       cfg.ClientIPv6,
 		CreatedAt:  time.Now(),
+		EnrolledAt: time.Now(),
 	}
 	exit.SetTunnel(tunnel)
 
@@ -1052,7 +1197,7 @@ func (p *Pool) statusLocked() map[string]any {
 		standby[i] = fmt.Sprintf("%s (%s, served=%d, streams=%d)", e.ID, e.stateLocked(), e.servedCount(), e.streams)
 	}
 
-	return map[string]any{
+	out := map[string]any{
 		"pool_size":    p.config.PoolSize,
 		"desired":      p.desired,
 		"starting":     p.starting,
@@ -1063,6 +1208,15 @@ func (p *Pool) statusLocked() map[string]any {
 		"exits":        exits,
 		"standby":      standby,
 	}
+	if p.lastRejected != nil {
+		out["last_rejected"] = map[string]any{
+			"exit":   p.lastRejected.Exit,
+			"ip":     p.lastRejected.IP,
+			"reason": p.lastRejected.Reason,
+			"at":     p.lastRejected.At,
+		}
+	}
+	return out
 }
 
 func (p *Pool) Close() {

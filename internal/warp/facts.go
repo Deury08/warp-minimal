@@ -95,6 +95,7 @@ type ExitFact struct {
 	Served        int64      `json:"served"`
 	Streams       int        `json:"streams"`
 	CreatedAt     int64      `json:"created_at"`
+	EnrolledAt    int64      `json:"enrolled_at,omitempty"`
 	CooldownUntil int64      `json:"cooldown_until"`
 	InUseSince    int64      `json:"in_use_since"`
 	IP            string     `json:"ip,omitempty"`
@@ -185,6 +186,16 @@ func traceEgressIPAt(ctx context.Context, dial func(context.Context, string, str
 	return "", errors.New("trace: body has no ip= line")
 }
 
+// invalidateTraceCache clears the freshness mark of the last egress observation
+// so the next ObserveEgressIP performs a fresh trace through the tunnel instead
+// of serving a cached IP. Used when a candidate exit is verified before being
+// put into service: its observed_at must be posterior to the rotation request.
+func (e *Exit) invalidateTraceCache() {
+	e.obsMu.Lock()
+	e.obs.observedAt = time.Time{}
+	e.obsMu.Unlock()
+}
+
 // ObserveEgressIP devuelve la IP de egreso que Cloudflare ve para el túnel de
 // ESTA exit. No activa ni promueve nada: cada exit ya tiene su propio túnel
 // vivo, así que observar una no altera el tráfico de las demás.
@@ -262,6 +273,7 @@ func (e *Exit) factLocked() ExitFact {
 		Served:        e.servedCount(),
 		Streams:       e.streams,
 		CreatedAt:     epochSec(e.CreatedAt),
+		EnrolledAt:    epochSec(e.EnrolledAt),
 		CooldownUntil: epochSec(e.Cooldown),
 		InUseSince:    epochSec(e.InUseSince),
 	}

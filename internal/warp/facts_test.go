@@ -383,3 +383,31 @@ func TestStateLockedValues(t *testing.T) {
 		})
 	}
 }
+
+func TestInvalidateTraceCacheForcesFreshTrace(t *testing.T) {
+	e := &Exit{ID: "warp-inv"}
+	e.obs.ip = "2606:4700:10::1"
+	e.obs.family = "v6"
+	e.obs.observedAt = time.Now()
+
+	e.invalidateTraceCache()
+
+	ip, _, _, err := e.observeEgressIP(context.Background(), nil)
+	if err == nil {
+		t.Fatal("after invalidation with no dial, observe must fail instead of serving the cached IP")
+	}
+	if ip != "" {
+		t.Fatalf("ip = %q, want empty: the cache was invalidated", ip)
+	}
+}
+
+func TestFactLockedPublishesEnrolledAt(t *testing.T) {
+	e := &Exit{ID: "warp-enrolled", CreatedAt: time.Unix(1000, 0), EnrolledAt: time.Unix(1100, 0)}
+	f := e.factLocked()
+	if f.EnrolledAt != 1100 {
+		t.Fatalf("EnrolledAt = %d, want 1100", f.EnrolledAt)
+	}
+	if f.CreatedAt != 1000 {
+		t.Fatalf("CreatedAt = %d, want 1000", f.CreatedAt)
+	}
+}

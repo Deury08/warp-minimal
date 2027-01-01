@@ -13,6 +13,7 @@ func standbyPool(t *testing.T, size, standby int, store MembershipStore) (*Pool,
 	t.Helper()
 	var n atomic.Int64
 	p := newPoolWith(PoolConfig{PoolSize: size, Standby: standby, Membership: store}, poolOptions{
+		verifyEgress: verifyByID,
 		factory: func(ctx context.Context) (*Exit, error) {
 			return fakeExit(fmt.Sprintf("warp-gen-%d", n.Add(1))), nil
 		},

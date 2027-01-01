@@ -26,6 +26,7 @@ func fakeExit(id string) *Exit {
 func testPool(t *testing.T, size int, factory exitFactory) *Pool {
 	t.Helper()
 	p := newPoolWith(PoolConfig{PoolSize: size}, poolOptions{
+		verifyEgress:     verifyByID,
 		factory:          factory,
 		fillRetryInitial: time.Millisecond,
 		fillRetryMax:     2 * time.Millisecond,
@@ -140,6 +141,7 @@ func TestPoolCloseDuringFillEnrollmentLeaksNothing(t *testing.T) {
 	gate := make(chan struct{})
 	var closes, calls atomic.Int64
 	p := newPoolWith(PoolConfig{PoolSize: 1}, poolOptions{
+		verifyEgress: verifyByID,
 		factory: func(context.Context) (*Exit, error) {
 			if calls.Add(1) == 1 {
 				<-gate
@@ -182,6 +184,7 @@ func TestAcquireJoinsFillWithoutRace(t *testing.T) {
 func TestPermanentReplacementFailureReleasesSlot(t *testing.T) {
 	var calls atomic.Int64
 	p := newPoolWith(PoolConfig{PoolSize: 1}, poolOptions{
+		verifyEgress: verifyByID,
 		factory: func(context.Context) (*Exit, error) {
 			if calls.Add(1) == 1 {
 				return fakeExit("warp-dead"), nil
@@ -237,6 +240,7 @@ func swapPool(t *testing.T, size int) *Pool {
 	t.Helper()
 	var n atomic.Int64
 	p := newPoolWith(PoolConfig{PoolSize: size}, poolOptions{
+		verifyEgress: verifyByID,
 		factory: func(ctx context.Context) (*Exit, error) {
 			return fakeExit(fmt.Sprintf("warp-gen-%d", n.Add(1))), nil
 		},
@@ -475,6 +479,7 @@ func TestRecycleFansOutPerExitAndStaysIdempotent(t *testing.T) {
 		return fakeExit(fmt.Sprintf("warp-gen-%d", id)), nil
 	}
 	p := newPoolWith(PoolConfig{PoolSize: 2}, poolOptions{
+		verifyEgress:     verifyByID,
 		factory:          factory,
 		fillRetryInitial: time.Millisecond,
 		fillRetryMax:     2 * time.Millisecond,
@@ -645,6 +650,7 @@ func TestSwapMakeBeforeBreakAbortsOnEnrollmentFailure(t *testing.T) {
 		return fakeExit(fmt.Sprintf("warp-abort-%d", n.Add(1))), nil
 	}
 	p := newPoolWith(PoolConfig{PoolSize: 2}, poolOptions{
+		verifyEgress:     verifyByID,
 		factory:          factory,
 		fillRetryInitial: time.Millisecond,
 		fillRetryMax:     2 * time.Millisecond,
@@ -700,5 +706,150 @@ func TestSwapRejectsUnknownMode(t *testing.T) {
 	p.mu.Unlock()
 	if draining {
 		t.Fatal("an invalid mode marked the target draining")
+	}
+}
+
+// verifyByID returns a distinct egress IP per exit id, so a freshly enrolled
+// candidate never collides with the exit it replaces unless a test says so.
+func verifyByID(_ context.Context, e *Exit) (string, error) {
+	return "2001:db8::" + e.ID, nil
+}
+
+func poolContains(p *Pool, target *Exit) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.containsLocked(target)
+}
+
+// TestSwapVerifiedRejectsSameIP pins S2: a candidate that would egress from the
+// same IP as the exit it replaces is rejected, the old exit keeps serving, and
+// /health exposes the rejection as last_rejected.
+func TestSwapVerifiedRejectsSameIP(t *testing.T) {
+	const sameIP = "2001:db8::same"
+	var n atomic.Int64
+	p := newPoolWith(PoolConfig{PoolSize: 2}, poolOptions{
+		verifyEgress: func(context.Context, *Exit) (string, error) { return sameIP, nil },
+		factory: func(context.Context) (*Exit, error) {
+			return fakeExit(fmt.Sprintf("warp-same-%d", n.Add(1))), nil
+		},
+		fillRetryInitial: time.Millisecond,
+		fillRetryMax:     2 * time.Millisecond,
+		replaceAttempts:  1,
+		replaceInitial:   time.Millisecond,
+		replaceMax:       2 * time.Millisecond,
+	})
+	t.Cleanup(p.Close)
+	waitActive(t, p, 2)
+	target := exitAt(p, 0)
+
+	started, _, reason := p.Swap(target.ID, "")
+	if !started || reason != "" {
+		t.Fatalf("Swap = started %v reason %q; want started", started, reason)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := p.Status()["last_rejected"]; ok {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	rej, ok := p.Status()["last_rejected"].(map[string]any)
+	if !ok {
+		t.Fatalf("last_rejected missing after a same_ip rejection: %v", p.Status())
+	}
+	if rej["exit"] != target.ID || rej["ip"] != sameIP || rej["reason"] != "same_ip" {
+		t.Fatalf("last_rejected = %v, want exit=%s ip=%s reason=same_ip", rej, target.ID, sameIP)
+	}
+	if at, _ := rej["at"].(int64); at == 0 {
+		t.Fatalf("last_rejected.at = %v, want epoch seconds", rej["at"])
+	}
+	waitHealthy(t, p, 2)
+	if exitAt(p, 0) != target {
+		t.Fatal("a rejected candidate replaced the target anyway")
+	}
+	p.mu.Lock()
+	draining := target.draining
+	p.mu.Unlock()
+	if draining {
+		t.Fatal("target still draining after the candidate was rejected: it must keep serving")
+	}
+	if activeExits(p) != 2 {
+		t.Fatalf("active = %d after rejection, want 2", activeExits(p))
+	}
+}
+
+// TestSwapVerifiedRejectsVerifyFailed pins S2: when the candidate's egress trace
+// fails the swap is refused with verify_failed and the old exit keeps serving.
+func TestSwapVerifiedRejectsVerifyFailed(t *testing.T) {
+	var n atomic.Int64
+	p := newPoolWith(PoolConfig{PoolSize: 2}, poolOptions{
+		verifyEgress: func(context.Context, *Exit) (string, error) {
+			return "", errors.New("trace boom")
+		},
+		factory: func(context.Context) (*Exit, error) {
+			return fakeExit(fmt.Sprintf("warp-vf-%d", n.Add(1))), nil
+		},
+		fillRetryInitial: time.Millisecond,
+		fillRetryMax:     2 * time.Millisecond,
+		replaceAttempts:  1,
+		replaceInitial:   time.Millisecond,
+		replaceMax:       2 * time.Millisecond,
+	})
+	t.Cleanup(p.Close)
+	waitActive(t, p, 2)
+	target := exitAt(p, 0)
+
+	started, _, reason := p.Swap(target.ID, "")
+	if !started || reason != "" {
+		t.Fatalf("Swap = started %v reason %q; want started", started, reason)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := p.Status()["last_rejected"]; ok {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	rej, ok := p.Status()["last_rejected"].(map[string]any)
+	if !ok {
+		t.Fatalf("last_rejected missing after verify_failed: %v", p.Status())
+	}
+	if rej["reason"] != "verify_failed" || rej["exit"] != target.ID {
+		t.Fatalf("last_rejected = %v, want reason=verify_failed exit=%s", rej, target.ID)
+	}
+	waitHealthy(t, p, 2)
+	p.mu.Lock()
+	draining := target.draining
+	p.mu.Unlock()
+	if draining {
+		t.Fatal("target still draining after verify_failed: it must keep serving")
+	}
+	if activeExits(p) != 2 {
+		t.Fatalf("active = %d after rejection, want 2", activeExits(p))
+	}
+}
+
+// TestSwapVerifiedAcceptsFreshEgress pins the happy path: a candidate with a
+// different egress IP completes the swap and leaves no last_rejected behind.
+func TestSwapVerifiedAcceptsFreshEgress(t *testing.T) {
+	p := swapPool(t, 2)
+	target := exitAt(p, 0)
+
+	started, _, reason := p.Swap(target.ID, "")
+	if !started || reason != "" {
+		t.Fatalf("Swap = started %v reason %q; want started", started, reason)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && poolContains(p, target) {
+		time.Sleep(time.Millisecond)
+	}
+	if poolContains(p, target) {
+		t.Fatalf("target still in the pool after a verified swap: %v", p.Status())
+	}
+	waitHealthy(t, p, 2)
+	if _, has := p.Status()["last_rejected"]; has {
+		t.Fatalf("last_rejected present after a clean swap: %v", p.Status())
 	}
 }
