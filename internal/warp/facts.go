@@ -90,12 +90,15 @@ func (e *Exit) traceFact() (TraceFact, bool) {
 // faltar: si el trace falla y no hay cache, quedan ausentes y el resto se
 // reporta igual. El plano de control decide qué hacer sin IP; warp-minimal no.
 type ExitFact struct {
-	ID            string     `json:"id"`
-	State         string     `json:"state"`
-	Served        int64      `json:"served"`
-	Streams       int        `json:"streams"`
-	CreatedAt     int64      `json:"created_at"`
-	EnrolledAt    int64      `json:"enrolled_at,omitempty"`
+	ID         string `json:"id"`
+	State      string `json:"state"`
+	Served     int64  `json:"served"`
+	Streams    int    `json:"streams"`
+	CreatedAt  int64  `json:"created_at"`
+	EnrolledAt int64  `json:"enrolled_at,omitempty"`
+	// Rekeying is true only while a device-key rotation owns this exit; it is
+	// omitted otherwise so consumers see the key when it carries information.
+	Rekeying      bool       `json:"rekeying,omitempty"`
 	CooldownUntil int64      `json:"cooldown_until"`
 	InUseSince    int64      `json:"in_use_since"`
 	IP            string     `json:"ip,omitempty"`
@@ -274,6 +277,7 @@ func (e *Exit) factLocked() ExitFact {
 		Streams:       e.streams,
 		CreatedAt:     epochSec(e.CreatedAt),
 		EnrolledAt:    epochSec(e.EnrolledAt),
+		Rekeying:      e.rekeying,
 		CooldownUntil: epochSec(e.Cooldown),
 		InUseSince:    epochSec(e.InUseSince),
 	}

@@ -29,6 +29,15 @@ type Exit struct {
 	// new work and is retired (after draining) once its op finishes. Guarded by
 	// Pool.mu.
 	removing bool
+	// rekeying marks an exit whose device-key rotation is in flight. Guarded by
+	// Pool.mu and published as rekeying:true in /exits.
+	rekeying bool
+	// deviceID and token are the Cloudflare registration this exit belongs to.
+	// Rekey PATCHes a new key over that SAME registration (no new enrollment,
+	// so the egress IP and the exit id do not change). Never published, never
+	// logged, never serialized.
+	deviceID string
+	token    string
 
 	// served counts the CONNECT tunnels this exit established. Monotonic and never
 	// reset, so a client whose HTTP stack hides the CONNECT reply can still

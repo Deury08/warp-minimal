@@ -41,6 +41,7 @@ const (
 	opSwap    exitOpKind = "swap"
 	opRecycle exitOpKind = "recycle"
 	opRemove  exitOpKind = "remove"
+	opRekey   exitOpKind = "rekey"
 )
 
 // Swap modes accepted by POST /swap. An empty mode means the default,
@@ -76,6 +77,11 @@ type poolOptions struct {
 	// verifyEgress observes the real egress IP of an exit through its tunnel.
 	// nil uses the production trace (ObserveEgressIP with the cache cleared).
 	verifyEgress egressVerifier
+
+	// rekeyTunnel rotates the device key over the existing registration and
+	// returns a new tunnel for that SAME device. nil uses the production MASQUE
+	// re-enrollment (PATCH /reg/<id> with a fresh EC key, no new device).
+	rekeyTunnel func(context.Context, *Exit) (*Tunnel, error)
 }
 
 // egressVerifier returns the egress IP an exit currently uses. Injected in
@@ -120,6 +126,9 @@ type Pool struct {
 	retrying      map[*Exit]bool
 	membership    MembershipStore
 	verify        egressVerifier
+	rekey         func(context.Context, *Exit) (*Tunnel, error)
+	rekeyState    string // "" (idle) | rekeying | done | failed
+	rekeyAt       time.Time
 	lastRejected  *swapRejection
 	stopped       chan struct{}
 	closeOnce     sync.Once
@@ -196,6 +205,11 @@ func newPoolWith(cfg PoolConfig, opt poolOptions) *Pool {
 		p.verify = opt.verifyEgress
 	} else {
 		p.verify = defaultEgressVerifier
+	}
+	if opt.rekeyTunnel != nil {
+		p.rekey = opt.rekeyTunnel
+	} else {
+		p.rekey = p.rotateKey
 	}
 
 	// A single reconciler owns filling: two enrollments racing on the same
@@ -1067,6 +1081,152 @@ func (p *Pool) desiredNow() int {
 	return p.desired
 }
 
+// rotateKey re-enrolls an exit's tunnel against its EXISTING registration:
+// NewMasqueTunnel PATCHes a fresh EC key over /reg/<deviceID> (no POST /reg, no
+// new device, so the egress IP stays) and dials a fresh QUIC session on it.
+func (p *Pool) rotateKey(ctx context.Context, e *Exit) (*Tunnel, error) {
+	if e.deviceID == "" || e.token == "" {
+		return nil, fmt.Errorf("exit %s has no registration credentials to rekey", e.ID)
+	}
+	cfg := WireGuardConfig{DeviceID: e.deviceID, Token: e.token}
+	return NewMasqueTunnel(ctx, cfg, "", p.config.Resolver)
+}
+
+// Rekey rotates one exit's device key over its existing Cloudflare
+// registration, keeping the exit id and its egress IP. Accepted asynchronously:
+// started is true only for the call that launched the op, while a duplicate
+// that arrives in flight is still accepted (202) without duplicating work.
+// Reasons: "unknown_exit", "op_in_progress" (a swap or remove owns the exit),
+// "no_standby" (the exit is not usable right now).
+func (p *Pool) Rekey(id string) (started bool, desired int, reason string) {
+	p.mu.Lock()
+	var target *Exit
+	for _, e := range p.exits {
+		if e.ID == id {
+			target = e
+			break
+		}
+	}
+	if target == nil {
+		d := p.desired
+		p.mu.Unlock()
+		return false, d, "unknown_exit"
+	}
+	if op := p.ops[target]; op != nil {
+		if op.kind == opRekey {
+			// Duplicate in flight: accepted without duplicating work.
+			d := p.desired
+			p.mu.Unlock()
+			return false, d, ""
+		}
+		d := p.desired
+		p.mu.Unlock()
+		return false, d, "op_in_progress"
+	}
+	if !p.usableLocked(target) {
+		d := p.desired
+		p.mu.Unlock()
+		return false, d, "no_standby"
+	}
+	target.rekeying = true
+	p.ops[target] = &exitOp{kind: opRekey, target: target}
+	p.rekeyState = "rekeying"
+	p.rekeyAt = time.Now()
+	p.recountLocked()
+	d := p.desired
+	p.mu.Unlock()
+	log.Printf("WARP rekey requested for %s", target.ID)
+	go p.completeRekey(target)
+	return true, d, ""
+}
+
+// completeRekey finishes one rekey op: it prepares the new tunnel for the SAME
+// device while the old one keeps serving, then drains the live streams (120s
+// cap) and swaps the tunnel under the lock, closing the old one afterwards. A
+// failed rotation leaves the old tunnel intact.
+func (p *Pool) completeRekey(target *Exit) {
+	outcome := "failed"
+	defer func() {
+		p.mu.Lock()
+		delete(p.ops, target)
+		target.rekeying = false
+		still := false
+		for _, op := range p.ops {
+			if op.kind == opRekey {
+				still = true
+				break
+			}
+		}
+		if still {
+			p.rekeyState = "rekeying"
+		} else {
+			p.rekeyState = outcome
+		}
+		p.rekeyAt = time.Now()
+		p.recountLocked()
+		p.mu.Unlock()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), registrationTimeout)
+	tunnel, err := p.rekey(ctx, target)
+	cancel()
+	if err != nil {
+		log.Printf("WARP rekey for %s failed: %v", target.ID, err)
+		return
+	}
+
+	p.mu.Lock()
+	if p.closedLocked() || p.ops[target] == nil {
+		p.mu.Unlock()
+		if tunnel != nil {
+			tunnel.Close()
+		}
+		return
+	}
+	// New tunnel is ready: stop handing the exit new work while its live
+	// streams finish on the old tunnel, then install the new one.
+	target.draining = true
+	p.recountLocked()
+	p.mu.Unlock()
+
+	if !p.waitDrained(target) {
+		if tunnel != nil {
+			tunnel.Close()
+		}
+		return
+	}
+
+	p.mu.Lock()
+	old := target.tunnel
+	target.tunnel = tunnel
+	target.draining = false
+	target.EnrolledAt = time.Now()
+	p.recountLocked()
+	p.mu.Unlock()
+
+	// Fresh trace after the rotation: /exits must not keep reporting an IP
+	// observed before the key changed.
+	target.invalidateTraceCache()
+	if old != nil {
+		old.Close()
+	}
+	outcome = "done"
+	log.Printf("WARP rekey for %s done: device key rotated on the same registration (same egress IP)", target.ID)
+}
+
+// RekeyStatus reports the pool-wide state of the last rekey operation: idle
+// before any, rekeying while one is in flight, done or failed after the last
+// transition, with the epoch-second timestamp of that transition.
+func (p *Pool) RekeyStatus() (state string, at int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	state = p.rekeyState
+	if state == "" {
+		state = "idle"
+	}
+	return state, epochSec(p.rekeyAt)
+}
+
 func (p *Pool) createExit(ctx context.Context) (*Exit, error) {
 	ctx, cancel := context.WithTimeout(ctx, registrationTimeout)
 	defer cancel()
@@ -1089,6 +1249,8 @@ func (p *Pool) createExit(ctx context.Context) (*Exit, error) {
 		IPv6:       cfg.ClientIPv6,
 		CreatedAt:  time.Now(),
 		EnrolledAt: time.Now(),
+		deviceID:   cfg.DeviceID,
+		token:      cfg.Token,
 	}
 	exit.SetTunnel(tunnel)
 
