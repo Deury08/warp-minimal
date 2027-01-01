@@ -31,9 +31,9 @@ func TestClassifyRegistrationError(t *testing.T) {
 		wantRetry int64
 	}{
 		{"nil", nil, "", 0},
-		{"429", fmt.Errorf("registration failed: %w", statusError(429, "slow down", "")), ErrorClassRateLimited, 900},
+		{"429 without Retry-After", fmt.Errorf("registration failed: %w", statusError(429, "slow down", "")), ErrorClassRateLimited, 0},
 		{"429 with Retry-After", fmt.Errorf("registration failed: %w", statusError(429, "slow down", "120")), ErrorClassRateLimited, 120},
-		{"1015 body", fmt.Errorf("registration failed: %w", statusError(403, "<html>error code: 1015</html>", "")), ErrorClassParse1015, 60},
+		{"1015 body without Retry-After", fmt.Errorf("registration failed: %w", statusError(403, "<html>error code: 1015</html>", "")), ErrorClassParse1015, 0},
 		{"1015 with Retry-After", fmt.Errorf("enrollment failed: %w", statusError(429, "error code: 1015", "30")), ErrorClassParse1015, 30},
 		{"server error", fmt.Errorf("registration failed: %w", statusError(500, "boom", "")), ErrorClassUnknown, 0},
 		{"local tls", &url.Error{Op: "Post", URL: "https://api.cloudflareclient.com", Err: tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}}, ErrorClassLocalTLS, 0},
@@ -76,11 +76,12 @@ func TestClassifyFailureReason(t *testing.T) {
 		wantRetry int64
 	}{
 		{"", ErrorClassUnknown, 0},
-		{"POST registration: status 429: slow down", ErrorClassRateLimited, 900},
-		{"connect-ip dial: status 429: too many requests", ErrorClassRateLimited, 900},
-		{"error code: 1015", ErrorClassParse1015, 60},
+		{"POST registration: status 429: slow down", ErrorClassRateLimited, 0},
+		{"connect-ip dial: status 429: too many requests", ErrorClassRateLimited, 0},
+		{"error code: 1015", ErrorClassParse1015, 0},
 		{"tls: failed to verify certificate", ErrorClassLocalTLS, 0},
 		{"proxyconnect tcp: dial tcp 127.0.0.1:3128: connection refused", ErrorClassLocalProxy, 0},
+		{"listen tcp 127.0.0.1:0: bind: address already in use", ErrorClassLocalProxy, 0},
 		{"tunnel read error: read tcp: connection reset by peer", ErrorClassNetwork, 0},
 		{"netstack tcp dial: i/o timeout", ErrorClassNetwork, 0},
 		{"hijacking not supported", ErrorClassUnknown, 0},

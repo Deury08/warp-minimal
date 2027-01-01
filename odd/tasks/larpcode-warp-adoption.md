@@ -201,3 +201,17 @@ Rama: `feat/larpcode-warp-adoption` (desde `main` @ `f5f4693`).
   (README.md/README.es.md de las cuatro features). El doc ODD viaja en el
   tracker; cada slice es buildable y verde por separado; los commits originales
   quedan en la rama local `backup/larpcode-warp-pre-split` (no se pushea).
+
+- L15 (precisión de contrato del bridge, congelada): (1) `retry_after_seconds`
+  presente SOLO con `rate_limited`/`parse_1015` y SOLO si Cloudflare dio un
+  `Retry-After` numérico; si no hay valor confiable se omite (se quitaron los
+  defaults 900/60). `error_class` aplica a salida viva que falla en runtime o a
+  la salida en cooldown/recycling cuyo reemplazo falló; un candidato que nunca
+  entró al pool no aparece; `local_proxy` cubre además bind/socket local.
+  (2) `last_rotation`: `ip_before`/`ip_after` son `null` (clave presente) si el
+  trace no pudo observarlas; `retry_after` es `null` salvo rate limit en esa
+  rotación; `exit_before` se omite si el exit id no cambió; se actualiza en
+  swap, recycle o rekey verificado (`ip_before == ip_after`, mismo exit), y un
+  swap fallido/rechazado no pisa la última rotación verificada. Correcciones
+  aplicadas en el slice 09 (contract-precision) sobre los slices 05–08; resto
+  del contrato sin cambios.

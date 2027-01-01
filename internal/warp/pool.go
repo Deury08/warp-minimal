@@ -112,16 +112,18 @@ type swapRejection struct {
 	At     int64  `json:"at"`
 }
 
-// exitRotation is the last completed make-before-break swap, published as
-// top-level last_rotation in /health. retry_after is seconds until another
-// rotation is recommended (0 when nothing throttles it).
+// exitRotation is the last completed verified rotation (swap, recycle or a
+// rekey of the same exit), published as top-level last_rotation in /health.
+// ip_before/ip_after are nil when the egress trace could not observe them;
+// retry_after is nil unless a rate_limited/parse_1015 window throttled that
+// rotation.
 type exitRotation struct {
-	IPBefore   string `json:"ip_before"`
-	IPAfter    string `json:"ip_after"`
-	RetryAfter int64  `json:"retry_after"`
-	At         int64  `json:"at"`
-	Exit       string `json:"exit"`
-	ExitBefore string `json:"exit_before"`
+	IPBefore   *string `json:"ip_before"`
+	IPAfter    *string `json:"ip_after"`
+	RetryAfter *int64  `json:"retry_after"`
+	At         int64   `json:"at"`
+	Exit       string  `json:"exit"`
+	ExitBefore string  `json:"exit_before,omitempty"`
 }
 
 type Pool struct {
@@ -826,7 +828,7 @@ func (p *Pool) swapMakeBeforeBreak(target *Exit) {
 				return
 			}
 			p.retireExit(target)
-			p.recordRotation(target, reserve, oldIP, ip)
+			p.recordRotation(target, reserve, oldIP, ip, nil)
 			return
 		}
 		reason := rejectionVerifyFailed
@@ -876,21 +878,36 @@ func (p *Pool) swapMakeBeforeBreak(target *Exit) {
 		return
 	}
 	p.retireExit(target)
-	p.recordRotation(target, replacement, oldIP, ip)
+	p.recordRotation(target, replacement, oldIP, ip, nil)
 }
 
-// recordRotation publishes the last completed rotation (S5) as top-level
-// last_rotation in /health.
-func (p *Pool) recordRotation(before, after *Exit, ipBefore, ipAfter string) {
-	p.mu.Lock()
-	p.lastRotation = &exitRotation{
-		IPBefore:   ipBefore,
-		IPAfter:    ipAfter,
-		RetryAfter: 0,
+// recordRotation publishes the last completed verified rotation (S5) as
+// top-level last_rotation in /health. A trace that could not observe an IP is
+// published as null, never as an empty string; exit_before is only present when
+// the exit id changed.
+func (p *Pool) recordRotation(before, after *Exit, ipBefore, ipAfter string, retryAfter *int64) {
+	ipPtr := func(ip string) *string {
+		if ip == "" {
+			return nil
+		}
+		return &ip
+	}
+	beforeID := ""
+	if before != nil {
+		beforeID = before.ID
+	}
+	rot := &exitRotation{
+		IPBefore:   ipPtr(ipBefore),
+		IPAfter:    ipPtr(ipAfter),
+		RetryAfter: retryAfter,
 		At:         time.Now().Unix(),
 		Exit:       after.ID,
-		ExitBefore: before.ID,
 	}
+	if beforeID != after.ID {
+		rot.ExitBefore = beforeID
+	}
+	p.mu.Lock()
+	p.lastRotation = rot
 	p.mu.Unlock()
 }
 
@@ -1220,6 +1237,10 @@ func (p *Pool) completeRekey(target *Exit) {
 		return
 	}
 
+	// Same exit, same egress IP: the verified rotation history still records a
+	// rekey (ip_before == ip_after) when the traces can observe both sides.
+	oldIP := p.probeEgress(target)
+
 	p.mu.Lock()
 	if p.closedLocked() || p.ops[target] == nil {
 		p.mu.Unlock()
@@ -1255,6 +1276,8 @@ func (p *Pool) completeRekey(target *Exit) {
 	if old != nil {
 		old.Close()
 	}
+	newIP := p.probeEgress(target)
+	p.recordRotation(target, target, oldIP, newIP, nil)
 	outcome = "done"
 	log.Printf("WARP rekey for %s done: device key rotated on the same registration (same egress IP)", target.ID)
 }
@@ -1424,14 +1447,26 @@ func (p *Pool) statusLocked() map[string]any {
 		}
 	}
 	if p.lastRotation != nil {
-		out["last_rotation"] = map[string]any{
-			"ip_before":   p.lastRotation.IPBefore,
-			"ip_after":    p.lastRotation.IPAfter,
-			"retry_after": p.lastRotation.RetryAfter,
+		rot := map[string]any{
+			"ip_before":   nil,
+			"ip_after":    nil,
+			"retry_after": nil,
 			"at":          p.lastRotation.At,
 			"exit":        p.lastRotation.Exit,
-			"exit_before": p.lastRotation.ExitBefore,
 		}
+		if p.lastRotation.IPBefore != nil {
+			rot["ip_before"] = *p.lastRotation.IPBefore
+		}
+		if p.lastRotation.IPAfter != nil {
+			rot["ip_after"] = *p.lastRotation.IPAfter
+		}
+		if p.lastRotation.RetryAfter != nil {
+			rot["retry_after"] = *p.lastRotation.RetryAfter
+		}
+		if p.lastRotation.ExitBefore != "" {
+			rot["exit_before"] = p.lastRotation.ExitBefore
+		}
+		out["last_rotation"] = rot
 	}
 	return out
 }
