@@ -14,6 +14,10 @@ type Exit struct {
 	Endpoint   string
 	IPv6       string
 	CreatedAt  time.Time
+	// EnrolledAt is when this exit's enrollment (register + tunnel) completed.
+	// /exits publishes it so the control plane can tell a freshly enrolled exit
+	// from an older one without inferring it from the trace cache.
+	EnrolledAt time.Time
 	Cooldown   time.Time
 	InUse      bool
 	streams    int // active conns THROUGH the exit; also the swap drain signal
@@ -92,6 +96,7 @@ var (
 	ErrWarpUnavailable = NewError("WARP egress unavailable")
 	ErrNoTunnel        = NewError("no tunnel available")
 	ErrNoHealthyExit   = NewError("no healthy WARP exit available")
+	ErrNoEgressIP      = NewError("egress trace returned no IP")
 )
 
 type warpError string

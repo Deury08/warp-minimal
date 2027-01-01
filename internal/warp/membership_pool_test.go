@@ -39,6 +39,7 @@ func memberPool(t *testing.T, size int, store MembershipStore) (*Pool, *atomic.I
 	t.Helper()
 	var n atomic.Int64
 	p := newPoolWith(PoolConfig{PoolSize: size, Membership: store}, poolOptions{
+		verifyEgress: verifyByID,
 		factory: func(ctx context.Context) (*Exit, error) {
 			return fakeExit(fmt.Sprintf("warp-gen-%d", n.Add(1))), nil
 		},
@@ -247,6 +248,7 @@ func TestPoolStartsFromPersistedDesired(t *testing.T) {
 	p, _ := memberPool(t, 1, nil)
 	// The helper above uses desired=pool_size; build one with an override.
 	p2 := newPoolWith(PoolConfig{PoolSize: 1, Desired: 3}, poolOptions{
+		verifyEgress: verifyByID,
 		factory: func(ctx context.Context) (*Exit, error) {
 			return fakeExit(fmt.Sprintf("warp-gen-%d", time.Now().UnixNano())), nil
 		},

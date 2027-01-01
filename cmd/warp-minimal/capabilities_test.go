@@ -65,6 +65,9 @@ func TestHealthDeclaresExitControlWithoutBreakingExits(t *testing.T) {
 	if ctrl["add"] != true || ctrl["remove"] != true || ctrl["standby"] != true {
 		t.Fatalf("exit_control add/remove/standby = %v/%v/%v, want true/true/true", ctrl["add"], ctrl["remove"], ctrl["standby"])
 	}
+	if ctrl["swap_verified"] != true {
+		t.Fatalf("exit_control.swap_verified = %v, want exact boolean true", ctrl["swap_verified"])
+	}
 }
 
 // TestHealthOmitsCapabilityWithoutFacts covers the other half of the contract:

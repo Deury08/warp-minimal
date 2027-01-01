@@ -358,6 +358,9 @@ func healthHandler(pool WGPoolStatuser, stackLabel string) http.HandlerFunc {
 		if _, ok := pool.(swappable); ok {
 			ctrl["swap_modes"] = []string{warp.SwapModeMakeBeforeBreak, warp.SwapModeDrainThenEnroll}
 		}
+		if v, ok := pool.(interface{ VerifiesSwapCandidate() bool }); ok && v.VerifiesSwapCandidate() {
+			ctrl["swap_verified"] = true
+		}
 		if _, ok := pool.(manageable); ok {
 			ctrl["add"] = true
 			ctrl["remove"] = true
