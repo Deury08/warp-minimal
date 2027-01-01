@@ -54,6 +54,9 @@ func TestHealthDeclaresExitControlWithoutBreakingExits(t *testing.T) {
 	if got, ok := caps["exits"].(bool); !ok || !got {
 		t.Fatalf("capabilities.exits = %v, want exact boolean true", caps["exits"])
 	}
+	if got, ok := caps["exits_history"].(bool); !ok || !got {
+		t.Fatalf("capabilities.exits_history = %v, want exact boolean true", caps["exits_history"])
+	}
 	ctrl, ok := caps["exit_control"].(map[string]any)
 	if !ok {
 		t.Fatalf("capabilities.exit_control missing: %s", rec.Body.String())

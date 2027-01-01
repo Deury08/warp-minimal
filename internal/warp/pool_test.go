@@ -930,3 +930,61 @@ func TestReplacementRegistrationFailureClassifiesCooldownExit(t *testing.T) {
 	p.mu.Unlock()
 	t.Fatalf("cooldown exit fact = {%q, %d}, want the replacement registration class {rate_limited, 900}", f.ErrorClass, f.RetryAfterSeconds)
 }
+
+// TestSwapRecordsLastRotation pins S5: a completed verified swap publishes the
+// top-level last_rotation fact in /health with the old and new egress IPs.
+func TestSwapRecordsLastRotation(t *testing.T) {
+	var n atomic.Int64
+	p := newPoolWith(PoolConfig{PoolSize: 2}, poolOptions{
+		verifyEgress: func(_ context.Context, e *Exit) (string, error) {
+			return "2001:db8::" + e.ID, nil
+		},
+		factory: func(context.Context) (*Exit, error) {
+			return fakeExit(fmt.Sprintf("warp-rot-%d", n.Add(1))), nil
+		},
+		fillRetryInitial: time.Millisecond,
+		fillRetryMax:     2 * time.Millisecond,
+		replaceAttempts:  1,
+		replaceInitial:   time.Millisecond,
+		replaceMax:       2 * time.Millisecond,
+	})
+	t.Cleanup(p.Close)
+	waitActive(t, p, 2)
+	target := exitAt(p, 0)
+	oldIP := "2001:db8::" + target.ID
+
+	if started, _, reason := p.Swap(target.ID, ""); !started || reason != "" {
+		t.Fatalf("Swap = started %v reason %q; want started", started, reason)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := p.Status()["last_rotation"]; ok {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	rot, ok := p.Status()["last_rotation"].(map[string]any)
+	if !ok {
+		t.Fatalf("last_rotation missing after a completed swap: %v", p.Status())
+	}
+	if rot["ip_before"] != oldIP {
+		t.Fatalf("last_rotation.ip_before = %v, want %s", rot["ip_before"], oldIP)
+	}
+	if rot["exit_before"] != target.ID {
+		t.Fatalf("last_rotation.exit_before = %v, want %s", rot["exit_before"], target.ID)
+	}
+	newID, _ := rot["exit"].(string)
+	if newID == "" || newID == target.ID {
+		t.Fatalf("last_rotation.exit = %q, want the replacement id", newID)
+	}
+	if rot["ip_after"] != "2001:db8::"+newID || rot["ip_after"] == rot["ip_before"] {
+		t.Fatalf("last_rotation.ip_after = %v, want a fresh IP for %s", rot["ip_after"], newID)
+	}
+	if retry, ok := rot["retry_after"].(int64); !ok || retry != 0 {
+		t.Fatalf("last_rotation.retry_after = %v, want 0", rot["retry_after"])
+	}
+	if at, ok := rot["at"].(int64); !ok || at == 0 {
+		t.Fatalf("last_rotation.at = %v, want epoch seconds", rot["at"])
+	}
+}

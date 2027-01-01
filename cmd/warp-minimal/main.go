@@ -354,6 +354,9 @@ func healthHandler(pool WGPoolStatuser, stackLabel string) http.HandlerFunc {
 		if _, ok := pool.(exitFacts); ok {
 			caps["exits"] = true
 		}
+		if h, ok := pool.(interface{ TracksExitHistory() bool }); ok && h.TracksExitHistory() {
+			caps["exits_history"] = true
+		}
 		ctrl := map[string]any{}
 		if _, ok := pool.(swappable); ok {
 			ctrl["swap_modes"] = []string{warp.SwapModeMakeBeforeBreak, warp.SwapModeDrainThenEnroll}
