@@ -334,19 +334,25 @@ diff only for an exit whose state and tunnel are still valid.
 ```json
 "capabilities": {
   "exits": true,
+  "exits_history": true,
   "exit_control": {
     "add": true,
     "remove": true,
     "swap_modes": ["make-before-break", "drain-then-enroll"],
-    "standby": true
+    "standby": true,
+    "swap_verified": true,
+    "rekey": true,
+    "rekey_state": "idle",
+    "rekey_at": 0
   }
 }
 ```
 
 The `exit_control` object is the sibling key for the new verbs (`add`,
-`remove`, `swap_modes`, `standby`). `capabilities.exits`
+`remove`, `swap_modes`, `standby`, `swap_verified`). `capabilities.exits`
 stays the exact boolean `true` — current relays read `true` or absence, and an
-object there would turn their preferred routing off. `exit_control` absent means
+object there would turn their preferred routing off. `exits_history` declares the
+top-level `last_rotation` fact in `/health`. `exit_control` absent means
 legacy: consumers must not call add/remove against such a build.
 
 The key is **absent**, not `false`, when the running build cannot serve
@@ -442,7 +448,10 @@ curl http://127.0.0.1:8789/exit/warp-18e5118a93b5c804
 | `state` | Exactly one of `healthy`, `in_use`, `draining`, `removing`, `cooldown`, `starting` (see below) |
 | `served` | `CONNECT` tunnels this exit established. Monotonic per exit and never reset — a recycle replaces the exits, so a fresh exit starts its own count at `0` |
 | `streams` | TCP flows in flight through this exit right now (exits are shared, so any number can ride one) |
-| `created_at` | When the exit was enrolled, epoch seconds |
+| `created_at` | When the exit was created, epoch seconds |
+| `enrolled_at` | When the enrollment (register + tunnel) completed, epoch seconds — omitted when unset |
+| `error_class` | Classifies why a non-healthy exit is failing: `""` while healthy, otherwise `rate_limited`, `parse_1015`, `local_tls`, `local_proxy`, `network` or `unknown` |
+| `retry_after_seconds` | Seconds to wait before retrying — **omitted unless** `error_class` is `rate_limited` or `parse_1015` |
 | `cooldown_until` | Epoch seconds when the cooldown lifts; `0` = not cooling down |
 | `in_use_since` | Epoch seconds of the current acquisition; `0` = nothing in flight |
 | `ip` | Egress address Cloudflare sees for this tunnel — **omitted when unknown** |
@@ -651,6 +660,13 @@ protocol notes of [`Diniboy1123/usque`](https://github.com/Diniboy1123/usque)
 ---
 
 ## Changelog
+
+### Unreleased
+- **Device-key rotation (`POST /rekey`, `capabilities.exit_control.rekey === true`)**: body `{"exit":"<id>"}` PATCHes a fresh key over the exit's existing Cloudflare registration (no new enrollment) and swaps in a new tunnel for the same device, so the exit id and egress IP do not change. `202 {"rekeying":true,"exit":"<id>","desired":<n>}`; a duplicate in flight answers 202 without duplicating work; an unknown exit answers plain-text `404`; never `407`. `/exits` and `/exit/<id>` add `rekeying: true` while the rotation owns the exit, and `/health` adds `exit_control.rekey_state` (`idle|rekeying|done|failed`) with `rekey_at` (epoch seconds)
+- **Verified swap (`capabilities.exit_control.swap_verified === true`)**: the default make-before-break swap verifies the replacement's egress through its own tunnel (fresh trace, cache cleared) before retiring the old exit. A candidate is rejected when its egress IP equals the replaced exit's (`same_ip`) or when the verification trace fails (`verify_failed`); the old exit keeps serving. `/health` adds top-level `last_rejected: {exit, ip, reason, at}`, exit facts add `enrolled_at` (epoch seconds), and the replacement's `observed_at` is posterior to the rotation request
+
+- **Registration failure classes (`error_class` + `retry_after_seconds`)**: `/exits` and `/exit/<id>` classify why a non-healthy exit is failing into `"" | rate_limited | parse_1015 | local_tls | local_proxy | network | unknown` (`""` while healthy) and publish `retry_after_seconds` only for `rate_limited` (default 900 s, or Cloudflare's `Retry-After`) and `parse_1015` (default 60 s). A failed replacement enrollment classifies the cooldown exit waiting for it. A client-side destination resolution error (DNS, loopback, unspecified) is a target error and never marks an exit failed nor sets `error_class`
+- **Rotation history (`capabilities.exits_history === true`)**: a completed verified swap publishes top-level `last_rotation: {ip_before, ip_after, retry_after, at, exit, exit_before}` in `/health`; `retry_after` is `0` when nothing throttles another rotation
 
 ### v0.4.0 (2026-11-14)
 - **`GET /exits` and `GET /exit/<id>`: the HTTP surface now publishes per-exit facts as JSON**, not only the `"<id> (<state>, served=N, streams=N)"` strings embedded in `/health`. Each fact carries `state`, `served`, `streams`, `created_at`, `cooldown_until`, `in_use_since`, the observed egress `ip`/`family`/`observed_at`, and the last `trace`. Timestamps are epoch SECONDS where `0` means "not applicable"; `ip`, `family` and `observed_at` are omitted when unknown; `/exit/<id>` answers `404` for an unknown id and `405` for a non-`GET`; a stack without the capability answers `404`, never `500`

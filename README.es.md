@@ -342,7 +342,10 @@ curl http://127.0.0.1:8789/exit/warp-18e5118a93b5c804
 | `state` | Exactamente uno de `healthy`, `in_use`, `draining`, `removing`, `cooldown`, `starting` |
 | `served` | Túneles `CONNECT` que estableció esta salida. Monótono por salida y nunca se resetea |
 | `streams` | Flujos TCP en vuelo por esta salida ahora mismo (las salidas se comparten) |
-| `created_at` | Cuándo se inscribió la salida, epoch en segundos |
+| `created_at` | Cuándo se creó la salida, epoch en segundos |
+| `enrolled_at` | Cuándo se completó la inscripción (registro + túnel), epoch en segundos — ausente si no está fijado |
+| `error_class` | Clasifica por qué falla una salida no sana: `""` cuando está sana, si no `rate_limited`, `parse_1015`, `local_tls`, `local_proxy`, `network` o `unknown` |
+| `retry_after_seconds` | Segundos antes de reintentar — **ausente salvo** que `error_class` sea `rate_limited` o `parse_1015` |
 | `cooldown_until` | Epoch en segundos en que se levanta el cooldown; `0` = sin cooldown |
 | `in_use_since` | Epoch en segundos de la adquisición actual; `0` = nada en vuelo |
 | `ip` | Dirección de egress que Cloudflare ve para este túnel — **ausente si no se conoce** |
@@ -468,6 +471,10 @@ con uno en curso.
 
 ## Registro de cambios
 
+### Sin publicar
+- **Rotación de clave de dispositivo (`POST /rekey`, `capabilities.exit_control.rekey === true`)**: body `{"exit":"<id>"}` hace PATCH de una clave nueva sobre el registro Cloudflare existente de la exit (sin enrollment nuevo) y cambia el túnel por uno nuevo del mismo dispositivo, así el exit id y la IP de egreso no cambian. `202 {"rekeying":true,"exit":"<id>","desired":<n>}`; un duplicado in-flight responde 202 sin duplicar trabajo; exit desconocido responde `404` en texto plano; nunca `407`. `/exits` y `/exit/<id>` suman `rekeying: true` mientras la rotación es dueña de la exit, y `/health` agrega `exit_control.rekey_state` (`idle|rekeying|done|failed`) con `rekey_at` (epoch en segundos)
+- **Swap verificado (`capabilities.exit_control.swap_verified === true`)**: el swap make-before-break por defecto verifica el egress del reemplazo por su propio túnel (trace fresco, cache invalidada) antes de retirar la salida vieja. Un candidato se rechaza si su IP de egress es igual a la de la salida reemplazada (`same_ip`) o si el trace de verificación falla (`verify_failed`); la salida vieja sigue sirviendo. `/health` suma top-level `last_rejected: {exit, ip, reason, at}`, los hechos por salida suman `enrolled_at` (epoch en segundos) y el `observed_at` del reemplazo queda posterior a la petición de rotación
+
 ### v0.5.1 (2026-12-26)
 - **Paridad WireGuard**: conteo de streams en `exitWG` (`Acquire`/`Release`) y `Swap`/`AddExits`/`RemoveExit` con el mismo contrato HTTP, razones y persistencia en `membership.json`; `capabilities.exit_control` declara `add`/`remove`/`swap_modes` (sin hechos `exits` ni `standby` en WireGuard)
 - **Reservas calientes (`standby: N` en config, default `0`)**: el pool mantiene `N` reservas inscriptas y sanas fuera de `exits[]`, no elegibles para tráfico y fuera de `desired`; un swap o un alta promueve una reserva bajo lock sin inscripción en el camino crítico, así la capacidad nunca baja de `desired`, y el reconciliador repone la reserva en segundo plano. Una reserva muerta se saca y se reemplaza sin tocar la membresía. `/health` publica `standby[]` y `capabilities.exit_control.standby`
@@ -477,6 +484,9 @@ con uno en curso.
 - **Operaciones por salida en paralelo**: `/swap` y `/recycle` se registran como una op por salida, así que dos swaps sobre salidas distintas corren a la vez; un segundo swap sobre la misma salida responde `409 {"ok":false,"error":"swap_in_progress"}`. `/recycle` pasa a ser un fan-out concurrente de swaps por salida: cada salida drena sus streams vivos (tope 120 s) antes de re-inscribirse, en lugar de cortarlos de inmediato, y una salida con una op en curso se saltea sin duplicarse. El formato de `exits[]`, las claves de `/health` y el contrato de `/recycle` (`202`, `recycling`, `started`, `ok == started`) no cambian
 
 - `-version` reporta `v0.5.1 (<commit corto>)`
+
+- **Clases de falla de registro (`error_class` + `retry_after_seconds`)**: `/exits` y `/exit/<id>` clasifican por qué falla una salida no sana en `"" | rate_limited | parse_1015 | local_tls | local_proxy | network | unknown` (`""` cuando está sana) y publican `retry_after_seconds` solo para `rate_limited` (900 s por defecto, o el `Retry-After` de Cloudflare) y `parse_1015` (60 s por defecto). Un enrollment de reemplazo fallido clasifica a la salida en cooldown que lo espera. Un error de resolución del cliente hacia el destino (DNS, loopback, unspecified) es un error de target y nunca marca la salida como failed ni fija `error_class`
+- **Historial de rotación (`capabilities.exits_history === true`)**: un swap verificado completado publica top-level `last_rotation: {ip_before, ip_after, retry_after, at, exit, exit_before}` en `/health`; `retry_after` es `0` cuando nada limita otra rotación
 
 ### v0.4.0 (2026-11-14)
 - **`GET /exits` y `GET /exit/<id>`: la superficie HTTP ahora publica hechos por salida en JSON**, no sólo los strings `"<id> (<estado>, served=N, streams=N)"` embebidos en `/health`. Cada hecho trae `state`, `served`, `streams`, `created_at`, `cooldown_until`, `in_use_since`, el `ip`/`family`/`observed_at` de egress observado y el último `trace`. Las marcas de tiempo son epoch en SEGUNDOS donde `0` significa "no aplica"; `ip`, `family` y `observed_at` se omiten cuando no se conocen; `/exit/<id>` responde `404` para un id desconocido y `405` para un método distinto de `GET`; un stack sin la capacidad responde `404`, nunca `500`
